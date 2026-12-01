@@ -2,6 +2,7 @@ import { logger } from '../../config/logger.js'
 import { env } from '../../config/env.js'
 import { buildCloudinaryUrl, normalizeCloudinaryDeliveryUrl } from '../../config/cloudinary.js'
 import { uploadImageWithCloudinaryFallback } from '../../utils/cloudinary-upload.js'
+import { deleteLocalImage, localPublicIdFromUrl, saveLocalImage } from '../../utils/local-image-storage.js'
 import { ReferralsRepository } from '../referrals/referrals.repository.js'
 import { ReferralsService } from '../referrals/referrals.service.js'
 
@@ -62,6 +63,16 @@ export class UsersService {
    * Upload avatar to Cloudinary and update user
    */
   async uploadAvatar(userId, fileStream) {
+    // STORAGE_DRIVER=local: square 400px WebP kept on this server; the previous local avatar file is removed.
+    if (env.STORAGE_DRIVER === 'local') {
+      const previous = await this.repo.findById(userId)
+      const result = await saveLocalImage(fileStream, { folder: 'avatars', square: 400 })
+      const user = await this.repo.updateAvatar(userId, result.url)
+      const oldId = localPublicIdFromUrl(previous?.avatar_url)
+      if (oldId) deleteLocalImage(oldId).catch((err) => logger.warn({ err }, 'Old avatar cleanup failed'))
+      return { success: true, avatar_url: this._normalizeUserMedia(user).avatar_url }
+    }
+
     try {
       const result = await uploadImageWithCloudinaryFallback(fileStream, {
         folder: `${env.CLOUDINARY_FOLDER}/avatars`,

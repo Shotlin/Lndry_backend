@@ -41,7 +41,7 @@ export default async function shopRoutes(fastify) {
         type: 'object',
         properties: {
           page: { type: 'integer', minimum: 1, default: 1 },
-          limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
+          limit: { type: 'integer', minimum: 0, maximum: 100, default: 20 },
           city: { type: 'string', maxLength: 100 },
           is_active: { type: 'string', enum: ['true', 'false'] },
           search: { type: 'string', maxLength: 200 },

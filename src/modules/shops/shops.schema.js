@@ -63,7 +63,7 @@ export const updateShopSchema = z.object({
 // ─── LIST SHOPS QUERY ────────────────────────────────────
 export const listShopsQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
-  limit: z.coerce.number().int().min(1).max(100).default(20),
+  limit: z.coerce.number().int().min(0).max(100).default(20),
   city: z.string().max(100).optional(),
   is_active: z.enum(['true', 'false']).optional(),
   search: z.string().max(200).optional(),

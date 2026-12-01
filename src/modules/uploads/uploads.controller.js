@@ -47,6 +47,8 @@ export class UploadsController {
       return reply.code(200).send(success(result, 'Image uploaded'))
     } catch (err) {
       request.log.error({ err }, 'Image upload failed in controller')
+      if (err?.statusCode === 413) return reply.code(413).send(error('Image is too large', 'FILE_TOO_LARGE'))
+      if (err?.statusCode === 400) return reply.code(400).send(error(err.message, 'INVALID_IMAGE'))
       return reply.code(400).send(error('Failed to upload image. Check cloud provider credentials.', 'UPLOAD_FAILED'))
     }
   }
@@ -75,6 +77,8 @@ export class UploadsController {
       return reply.code(200).send(success(results, `${results.length} image(s) uploaded`))
     } catch (err) {
       request.log.error({ err }, 'Multiple image upload failed in controller')
+      if (err?.statusCode === 413) return reply.code(413).send(error('Image is too large', 'FILE_TOO_LARGE'))
+      if (err?.statusCode === 400) return reply.code(400).send(error(err.message, 'INVALID_IMAGE'))
       return reply.code(400).send(error('Failed to upload images. Check cloud provider credentials.', 'UPLOAD_FAILED'))
     }
   }

@@ -196,16 +196,18 @@ export class VendorsService {
     // Deliberately excludes phone — it's copied from the vendor's login
     // account and isn't editable by anyone through this review UI.
     const updates = {}
-    if (data.owner_name !== undefined) updates.owner_name = data.owner_name
+    // A field the owner cleared arrives as '' - store it as NULL (not an empty string / invalid email).
+    const blankToNull = (value) => (typeof value === 'string' && value.trim() === '' ? null : value)
+    if (data.owner_name !== undefined) updates.owner_name = blankToNull(data.owner_name)
     if (data.name !== undefined) updates.name = data.name
-    if (data.description !== undefined) updates.description = data.description
-    if (data.email !== undefined) updates.email = data.email
-    if (data.gst_number !== undefined) updates.gst_number = data.gst_number
-    if (data.pan_number !== undefined) updates.pan_number = data.pan_number
-    if (data.bank_account_number !== undefined) updates.bank_account_number = data.bank_account_number
-    if (data.bank_ifsc !== undefined) updates.bank_ifsc = data.bank_ifsc
-    if (data.bank_name !== undefined) updates.bank_name = data.bank_name
-    if (data.bank_holder_name !== undefined) updates.bank_holder_name = data.bank_holder_name
+    if (data.description !== undefined) updates.description = blankToNull(data.description)
+    if (data.email !== undefined) updates.email = blankToNull(data.email)
+    if (data.gst_number !== undefined) updates.gst_number = blankToNull(data.gst_number)
+    if (data.pan_number !== undefined) updates.pan_number = blankToNull(data.pan_number)
+    if (data.bank_account_number !== undefined) updates.bank_account_number = blankToNull(data.bank_account_number)
+    if (data.bank_ifsc !== undefined) updates.bank_ifsc = blankToNull(data.bank_ifsc)
+    if (data.bank_name !== undefined) updates.bank_name = blankToNull(data.bank_name)
+    if (data.bank_holder_name !== undefined) updates.bank_holder_name = blankToNull(data.bank_holder_name)
 
     return target.kind === 'vendor'
       ? this.repo.update(target.record.id, updates)

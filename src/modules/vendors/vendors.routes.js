@@ -178,7 +178,8 @@ export default async function vendorRoutes(fastify) {
           owner_name: { type: 'string' },
           name: { type: 'string', minLength: 2, maxLength: 200 },
           description: { type: 'string' },
-          email: { type: 'string', format: 'email' },
+          // The dashboard sends '' for fields the owner left empty; blank is allowed and stored as null.
+          email: { type: 'string', maxLength: 255, pattern: '^$|^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$' },
           gst_number: { type: 'string' },
           pan_number: { type: 'string' },
           bank_account_number: { type: 'string' },

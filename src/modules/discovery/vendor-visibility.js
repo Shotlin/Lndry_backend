@@ -22,6 +22,23 @@
 export const EFFECTIVE_RADIUS_SQL =
   'COALESCE(NULLIF(v.approved_service_radius_km, 0), NULLIF(v.delivery_radius_km, 0), 5)'
 
+/**
+ * The price a vendor card / preview shows in the customer app (`min_rate_paise`). By default this is the vendor's
+ * Wash & Fold rate (Rs/kg) - the headline laundry price - instead of whichever single garment happens to be
+ * cheapest (e.g. a Rs16 steam iron). Vendors without a Wash & Fold rate fall back to their lowest rate.
+ * Table alias must be `v`.
+ */
+export const PREVIEW_RATE_PAISE_SQL = `COALESCE(
+  (SELECT MIN(vsr.rate_paise) FROM vendor_services vs
+     JOIN vendor_service_rates vsr ON vs.id = vsr.vendor_service_id
+     JOIN garment_types gt ON gt.id = vsr.garment_type_id
+    WHERE vs.vendor_id = v.id AND vsr.is_active = true AND vs.deleted_at IS NULL AND vs.approval_status = 'APPROVED'
+      AND gt.name = 'Wash & Fold' AND gt.unit = 'kg'),
+  (SELECT MIN(vsr.rate_paise) FROM vendor_services vs
+     JOIN vendor_service_rates vsr ON vs.id = vsr.vendor_service_id
+    WHERE vs.vendor_id = v.id AND vsr.is_active = true AND vs.deleted_at IS NULL AND vs.approval_status = 'APPROVED')
+)`
+
 /** Same rule in JS, for code that already has the vendor row. */
 export function effectiveRadiusKm(vendor) {
   const approved = Number(vendor?.approved_service_radius_km)

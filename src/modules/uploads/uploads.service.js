@@ -6,6 +6,7 @@ import {
   cloudinary,
 } from '../../config/cloudinary.js'
 import { uploadImageWithCloudinaryFallback } from '../../utils/cloudinary-upload.js'
+import { deleteLocalImage, isLocalPublicId, saveLocalImage } from '../../utils/local-image-storage.js'
 
 /**
  * Uploads service — Cloudinary image management
@@ -18,6 +19,16 @@ export class UploadsService {
    * @returns {Promise<{ url: string, publicId: string }>}
    */
   async uploadImage(fileStream, { folder, publicId } = {}) {
+    // STORAGE_DRIVER=local: compress to WebP and keep the file on this server instead of Cloudinary.
+    if (env.STORAGE_DRIVER === 'local') {
+      try {
+        return await saveLocalImage(fileStream, { folder })
+      } catch (error) {
+        logger.error({ err: error }, 'Local image save failed')
+        throw error
+      }
+    }
+
     try {
       const result = await uploadImageWithCloudinaryFallback(fileStream, {
         folder: folder || `${env.CLOUDINARY_FOLDER}/garment_rates`,
@@ -91,6 +102,11 @@ export class UploadsService {
    * @param {string} publicId
    */
   async deleteImage(publicId) {
+    // Files saved by the local driver carry a "local/" publicId; everything else is a Cloudinary asset.
+    if (isLocalPublicId(publicId)) {
+      return deleteLocalImage(publicId)
+    }
+
     try {
       const result = await cloudinary.uploader.destroy(publicId)
       logger.info({ publicId, result: result.result }, 'Image deleted from Cloudinary')

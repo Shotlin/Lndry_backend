@@ -110,6 +110,12 @@ const envSchema = z.object({
   CLOUDINARY_UPLOAD_PRESET: z.string().optional(),
   CLOUDINARY_FOLDER: z.string().default('laundry-app'),
 
+  // Where uploaded images are stored. "cloudinary" (default) keeps today's behaviour; "local" compresses to
+  // WebP on this server under MEDIA_DIR, which nginx serves at MEDIA_PUBLIC_URL (see utils/local-image-storage.js).
+  STORAGE_DRIVER: z.enum(['cloudinary', 'local']).default('cloudinary'),
+  MEDIA_DIR: z.string().default('/app/storage/media'),
+  MEDIA_PUBLIC_URL: z.string().default('https://api.lndry.in/media'),
+
   // Rate Limiting
   RATE_LIMIT_ENABLED: booleanFromEnv.default(true),
   // Authenticator-app (TOTP) two-factor for the admin dashboard: sign-in code and

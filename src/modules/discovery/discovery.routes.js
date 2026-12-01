@@ -2,7 +2,7 @@ import { query } from '../../config/database.js'
 import { success, error } from '../../utils/apiResponse.js'
 import { CategoriesRepository } from '../service-categories/service-categories.repository.js'
 import { CategoriesService } from '../service-categories/service-categories.service.js'
-import { eligibilityConditions, distanceKmSql, withinRadiusSql, EFFECTIVE_RADIUS_SQL } from './vendor-visibility.js'
+import { eligibilityConditions, distanceKmSql, withinRadiusSql, EFFECTIVE_RADIUS_SQL, PREVIEW_RATE_PAISE_SQL } from './vendor-visibility.js'
 
 export default async function discoveryRoutes(fastify) {
   const categoriesRepo = new CategoriesRepository()
@@ -253,10 +253,9 @@ export default async function discoveryRoutes(fastify) {
              ${distanceSelect},
              COALESCE((SELECT AVG(vendor_rating) FROM reviews r WHERE r.vendor_id = v.id AND r.deleted_at IS NULL), 5.0)::numeric(2,1) AS rating,
              COALESCE((SELECT COUNT(*) FROM reviews r WHERE r.vendor_id = v.id AND r.deleted_at IS NULL), 0)::int AS review_count,
-             (SELECT MIN(vsr.rate_paise) FROM vendor_services vs
-               JOIN vendor_service_rates vsr ON vs.id = vsr.vendor_service_id
-              WHERE vs.vendor_id = v.id AND vsr.is_active = true AND vs.deleted_at IS NULL AND vs.approval_status = 'APPROVED'
-             ) AS min_rate_paise
+             ${PREVIEW_RATE_PAISE_SQL} AS min_rate_paise,
+             'kg' AS preview_rate_unit,
+             'Wash & Fold' AS preview_rate_label
       FROM vendors v
       WHERE ${whereClause}
       ${orderByClause}, v.id ASC
@@ -316,10 +315,9 @@ export default async function discoveryRoutes(fastify) {
               v.google_review_count, v.google_business_name,
               COALESCE((SELECT AVG(vendor_rating) FROM reviews r WHERE r.vendor_id = v.id AND r.deleted_at IS NULL), 5.0)::numeric(2,1) AS rating,
               COALESCE((SELECT COUNT(*) FROM reviews r WHERE r.vendor_id = v.id AND r.deleted_at IS NULL), 0)::int AS review_count,
-              (SELECT MIN(vsr.rate_paise) FROM vendor_services vs
-                JOIN vendor_service_rates vsr ON vs.id = vsr.vendor_service_id
-               WHERE vs.vendor_id = v.id AND vsr.is_active = true AND vs.deleted_at IS NULL AND vs.approval_status = 'APPROVED'
-              ) AS min_rate_paise
+              ${PREVIEW_RATE_PAISE_SQL} AS min_rate_paise,
+              'kg' AS preview_rate_unit,
+              'Wash & Fold' AS preview_rate_label
        FROM vendors v
        WHERE ${conditions.join(' AND ')}`,
       [vendorId]

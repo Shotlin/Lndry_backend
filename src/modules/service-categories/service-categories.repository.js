@@ -149,8 +149,8 @@ export class CategoriesRepository {
     }
 
     const sortMap = {
-      price_asc: 'p.price ASC',
-      price_desc: 'p.price DESC',
+      price_asc: 'p.cost_price ASC',
+      price_desc: 'p.cost_price DESC',
       newest: 'p.created_at DESC',
       popular: 'p.total_sold DESC',
     }
@@ -164,8 +164,8 @@ export class CategoriesRepository {
          AND sib.is_active = true), 1)`
 
     const selectCols = `
-      p.id, p.name, p.slug, p.price, p.sale_price, p.stock_quantity,
-      p.unit, p.thumbnail_url, p.is_featured, p.total_sold,
+      p.id, p.name, p.slug, p.cost_price AS price, NULL::numeric AS sale_price, p.stock_quantity,
+      p.unit, COALESCE(p.images->0->>'url', p.images->>0) AS thumbnail_url, p.is_featured, p.total_sold,
       p.product_family_id, p.option_label, p.option_sort_order,
       p.is_default_option, p.food_type, p.origin_tag,
       p.custom_badges, p.display_delivery_minutes,
@@ -180,7 +180,7 @@ export class CategoriesRepository {
           SELECT ${selectCols},
             ROW_NUMBER() OVER (
               PARTITION BY COALESCE(p.product_family_id, p.id)
-              ORDER BY p.is_default_option DESC, p.option_sort_order ASC, p.price ASC
+              ORDER BY p.is_default_option DESC, p.option_sort_order ASC, p.cost_price ASC
             ) AS rn
           FROM garment_types p
           LEFT JOIN product_families pf ON pf.id = p.product_family_id
@@ -195,7 +195,7 @@ export class CategoriesRepository {
                created_at, family_name, option_count
         FROM ranked
         WHERE rn = 1
-        ORDER BY ${orderBy.replace(/p\./g, '')}
+        ORDER BY ${orderBy.replace(/p\.cost_price/g, 'price').replace(/p\./g, '')}
         LIMIT $${paramIdx} OFFSET $${paramIdx + 1}`,
         [...params, limit, offset]
       )
@@ -205,7 +205,7 @@ export class CategoriesRepository {
           SELECT p.id,
             ROW_NUMBER() OVER (
               PARTITION BY COALESCE(p.product_family_id, p.id)
-              ORDER BY p.is_default_option DESC, p.option_sort_order ASC, p.price ASC
+              ORDER BY p.is_default_option DESC, p.option_sort_order ASC, p.cost_price ASC
             ) AS rn
           FROM garment_types p
           WHERE ${where}

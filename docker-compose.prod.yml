@@ -15,6 +15,8 @@ x-backend-service: &backend-service
     - ./deploy/production/app.env
   volumes:
     - ${DOCUMENTS_DATA_DIR:-/srv/lndry/documents}:/app/storage/documents
+    # Uploaded images (STORAGE_DRIVER=local): the API writes here, nginx serves the same folder read-only.
+    - ${MEDIA_HOST_DIR:-/srv/lndry/media}:/app/storage/media
   environment:
     NODE_ENV: production
     HOST: 0.0.0.0
@@ -133,6 +135,7 @@ services:
     volumes:
       - ./deploy/production/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - /srv/lndry/certbot-webroot:/var/www/certbot:ro
+      - ${MEDIA_HOST_DIR:-/srv/lndry/media}:/srv/media:ro
       - /etc/letsencrypt:/etc/letsencrypt:ro
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/health/ready >/dev/null 2>&1 || exit 1"]
