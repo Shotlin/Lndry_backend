@@ -763,6 +763,10 @@ export const buildApp = async () => {
   const { default: vendorCounterOrdersRoutes } = await import('./modules/vendor-counter-orders/vendor-counter-orders.routes.js')
   await app.register(vendorCounterOrdersRoutes, { prefix: '/api/v1/vendor/counter' })
 
+  // Customer-facing order status link (public, read-only, signed token).
+  const { default: publicTrackingRoutes } = await import('./modules/public-tracking/public-tracking.routes.js')
+  await app.register(publicTrackingRoutes, { prefix: '/api/v1/public/track' })
+
   // POS (in-store) catalogue — vendor-scoped, independent of the marketplace catalogue.
   const { default: vendorPosCatalogueRoutes } = await import('./modules/vendor-pos-catalogue/vendor-pos-catalogue.routes.js')
   await app.register(vendorPosCatalogueRoutes, { prefix: '/api/v1/vendor/pos-catalogue' })

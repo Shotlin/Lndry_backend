@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { signTrackToken } from '../public-tracking/track-token.js'
 import { query, getClient } from '../../config/database.js'
 import { emit as emitAudit } from '../../utils/audit-log.js'
 import { VendorAdjustmentRulesRepository } from '../vendor-adjustment-rules/vendor-adjustment-rules.repository.js'
@@ -102,6 +103,7 @@ function presentOrder(row) {
   const paid = row.amount_paid_paise ?? 0
   return {
     id: row.id,
+    trackToken: signTrackToken(row.id),
     orderNumber: row.order_number,
     customer: { id: row.customer_user_id, name: row.customer_name || '', phone: row.customer_phone || '' },
     items: row.items || [],
