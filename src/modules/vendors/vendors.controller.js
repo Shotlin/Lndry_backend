@@ -130,6 +130,24 @@ export class VendorsController {
     }
   }
 
+  async adminSetActive(request, reply) {
+    try {
+      const result = await this.service.adminSetActive(request.params.id, request.body.active)
+      return reply.send(success(result, request.body.active ? 'Vendor activated' : 'Vendor deactivated'))
+    } catch (err) {
+      return sendCaughtError(reply, err, 'Could not change vendor status')
+    }
+  }
+
+  async adminDeleteVendor(request, reply) {
+    try {
+      const result = await this.service.adminDeleteVendor(request.params.id)
+      return reply.send(success(result, 'Vendor deleted'))
+    } catch (err) {
+      return sendCaughtError(reply, err, 'Could not delete vendor')
+    }
+  }
+
   async adminReview(request, reply) {
     try {
       const vendor = await this.service.adminReview(request.params.id, request.body)

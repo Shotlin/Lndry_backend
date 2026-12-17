@@ -191,6 +191,23 @@ export default async function vendorRoutes(fastify) {
     }
   }, controller.adminUpdateDetails.bind(controller))
 
+  const idParams = { type: 'object', required: ['id'], properties: { id: { type: 'string', format: 'uuid' } } }
+
+  fastify.put('/admin/:id/active', {
+    preHandler: adminPreHandlers,
+    schema: {
+      tags: ['Admin Vendors'],
+      summary: 'Activate or deactivate a vendor [Admin]',
+      params: idParams,
+      body: { type: 'object', required: ['active'], properties: { active: { type: 'boolean' } } }
+    }
+  }, controller.adminSetActive.bind(controller))
+
+  fastify.delete('/admin/:id', {
+    preHandler: adminPreHandlers,
+    schema: { tags: ['Admin Vendors'], summary: 'Delete a vendor (soft) [Admin]', params: idParams }
+  }, controller.adminDeleteVendor.bind(controller))
+
   fastify.post('/admin/:id/review', {
     preHandler: adminPreHandlers,
     schema: {

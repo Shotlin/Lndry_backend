@@ -1,3 +1,4 @@
+import { ACTIVE_ORDER_STATUSES } from '../../constants/orderStatus.js'
 import slugify from 'slugify'
 import { getClient, query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
@@ -212,6 +213,71 @@ export class VendorsService {
     return target.kind === 'vendor'
       ? this.repo.update(target.record.id, updates)
       : this.repo.updateApplication(target.record.id, updates)
+  }
+
+  async _requireLiveVendor(id) {
+    const target = await this._resolveReviewTarget(id)
+    if (!target || target.kind !== 'vendor') throw { statusCode: 404, message: 'Vendor not found' }
+    return target.record
+  }
+
+  // Deactivate hides the vendor from customers and blocks its staff login
+  // (login requires vendors.is_active). Reversible.
+  async adminSetActive(id, active) {
+    const vendor = await this._requireLiveVendor(id)
+    if (active) {
+      // Clearing marketplace_auto_published_at lets auto-publish list it again once ready.
+      await query(
+        `UPDATE vendors SET is_active = true, account_enabled = true,
+                status = CASE WHEN status = 'SUSPENDED' THEN 'APPROVED' ELSE status END,
+                marketplace_auto_published_at = CASE WHEN marketplace_published THEN marketplace_auto_published_at ELSE NULL END,
+                updated_at = NOW()
+          WHERE id = $1`,
+        [vendor.id]
+      )
+      autoPublishAfterChange(vendor.id)
+    } else {
+      await query(
+        `UPDATE vendors SET is_active = false, marketplace_published = false,
+                marketplace_auto_published_at = COALESCE(marketplace_auto_published_at, NOW()),
+                updated_at = NOW()
+          WHERE id = $1`,
+        [vendor.id]
+      )
+    }
+    return { id: vendor.id, is_active: active }
+  }
+
+  // Soft delete: order and money history stays, staff links are removed.
+  async adminDeleteVendor(id) {
+    const vendor = await this._requireLiveVendor(id)
+    const { rows } = await query(
+      'SELECT COUNT(*)::int AS open FROM orders WHERE vendor_id = $1 AND status::text = ANY($2::text[])',
+      [vendor.id, ACTIVE_ORDER_STATUSES]
+    )
+    if (rows[0].open > 0) {
+      throw { statusCode: 409, message: `This vendor has ${rows[0].open} order(s) in progress. Deactivate it now and delete after they finish.` }
+    }
+    const client = await getClient()
+    try {
+      await client.query('BEGIN')
+      await client.query(
+        `UPDATE vendors SET deleted_at = NOW(), is_active = false, account_enabled = false,
+                marketplace_published = false, updated_at = NOW() WHERE id = $1`,
+        [vendor.id]
+      )
+      await client.query(
+        'UPDATE vendor_employees SET is_active = false, deleted_at = NOW(), updated_at = NOW() WHERE vendor_id = $1 AND deleted_at IS NULL',
+        [vendor.id]
+      )
+      await client.query('COMMIT')
+    } catch (err) {
+      await client.query('ROLLBACK')
+      throw err
+    } finally {
+      client.release()
+    }
+    return { id: vendor.id, deleted: true }
   }
 
   async adminReview(id, { status, approvedRadius, approvedDailyCapacity, documentReviews, rejectionReason, correctionSections }) {
@@ -891,7 +957,7 @@ export class VendorsService {
     const customMinWeight = typeof payload === 'object' ? (payload.min_weight_kg !== undefined ? payload.min_weight_kg : 1.0) : 1.0
     const isAvailable = typeof payload === 'object' ? (payload.is_available !== undefined ? payload.is_available : true) : false
 
-    const catRes = await query('SELECT name, description FROM service_categories WHERE id = $1', [categoryId])
+    const catRes = await query('SELECT name, description, default_price FROM service_categories WHERE id = $1', [categoryId])
     const cat = catRes.rows[0]
     if (!cat) throw { statusCode: 404, message: 'Service category not found' }
 
@@ -909,13 +975,13 @@ export class VendorsService {
     // approved immediately.
     const { rows: vsRows } = await query(
       `INSERT INTO vendor_services (vendor_id, category_id, name, description, price, min_weight_kg, status, is_available, approval_status, approved_at, approved_by, rejection_reason)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL)
+       VALUES ($1, $2, $3, $4, COALESCE($5::numeric, $12::numeric), $6, $7, $8, $9, $10, $11, NULL)
        ON CONFLICT (vendor_id, category_id) DO UPDATE SET
          deleted_at = NULL,
          status = $7,
          name = EXCLUDED.name,
          description = EXCLUDED.description,
-         price = COALESCE(EXCLUDED.price, vendor_services.price),
+         price = COALESCE($5::numeric, vendor_services.price, EXCLUDED.price),
          min_weight_kg = COALESCE(EXCLUDED.min_weight_kg, vendor_services.min_weight_kg),
          is_available = EXCLUDED.is_available,
          approval_status = $9,
@@ -924,7 +990,7 @@ export class VendorsService {
          rejection_reason = NULL,
          updated_at = NOW()
        RETURNING id, status, name, description, price, min_weight_kg, is_available, approval_status`,
-      [vendorId, categoryId, serviceName, serviceDesc, customPrice, customMinWeight, serviceStatus, isAvailable, approvalStatus, approvedAt, approvedBy]
+      [vendorId, categoryId, serviceName, serviceDesc, customPrice, customMinWeight, serviceStatus, isAvailable, approvalStatus, approvedAt, approvedBy, cat.default_price]
     )
     const vs = vsRows[0]
 
@@ -937,13 +1003,15 @@ export class VendorsService {
       [vs.id]
     )
 
-    const { rows: gts } = await query('SELECT id FROM garment_types WHERE category_id = $1 AND is_active = true', [categoryId])
+    const { rows: gts } = await query('SELECT id, default_rate_paise FROM garment_types WHERE category_id = $1 AND is_active = true', [categoryId])
     for (const gt of gts) {
       await query(
         `INSERT INTO vendor_service_rates (vendor_service_id, garment_type_id, rate_paise, is_active)
-         VALUES ($1, $2, 0, true)
-         ON CONFLICT (vendor_service_id, garment_type_id) DO NOTHING`,
-        [vs.id, gt.id]
+         VALUES ($1, $2, $3, true)
+         ON CONFLICT (vendor_service_id, garment_type_id)
+         DO UPDATE SET rate_paise = EXCLUDED.rate_paise
+         WHERE vendor_service_rates.rate_paise = 0`,
+        [vs.id, gt.id, gt.default_rate_paise || 0]
       )
     }
 
@@ -1136,7 +1204,14 @@ export class VendorsService {
 
     if (!gtId) throw { statusCode: 400, message: 'garment_type_id or garment_type_name is required' }
 
-    const ratePaise = parseInt(data.rate_paise, 10) || 0
+    let ratePaise = parseInt(data.rate_paise, 10) || 0
+    if (ratePaise > 0) {
+      // The first price ever entered for a garment becomes its default.
+      await query('UPDATE garment_types SET default_rate_paise = $2 WHERE id = $1 AND default_rate_paise IS NULL', [gtId, ratePaise])
+    } else {
+      const { rows } = await query('SELECT default_rate_paise FROM garment_types WHERE id = $1', [gtId])
+      ratePaise = rows[0]?.default_rate_paise || 0
+    }
     await query(
       `INSERT INTO vendor_service_rates (vendor_service_id, garment_type_id, rate_paise, is_active)
        VALUES ($1, $2, $3, true)
