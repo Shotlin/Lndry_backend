@@ -480,7 +480,8 @@ export const prepareOrderSchema = {
       address_id: { type: 'string', format: 'uuid' },
       slot_id: { type: 'string', format: 'uuid' },
       coupon_code: { type: 'string', minLength: 1, maxLength: 50 },
-      is_express_pickup: { type: 'boolean' }
+      is_express_pickup: { type: 'boolean' },
+      express_type_id: { type: 'string', format: 'uuid' }
     }
   },
   response: {

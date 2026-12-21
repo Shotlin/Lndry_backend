@@ -264,7 +264,7 @@ async function buildFromOrder(ref) {
   const reEvaluated = fb.original_subtotal_paise != null
   const deliveryFeePaise = int(fb.delivery_fee_paise ?? toPaise(o.delivery_fee))
   const platformFeePaise = int(fb.platform_fee_paise ?? toPaise(Number(o.platform_fee || 0) + Number(o.handling_fee || 0)))
-  const expressFeePaise = reEvaluated ? 0 : int(fb.express_fee_paise)
+  const expressFeePaise = reEvaluated && !fb.express_type ? 0 : int(fb.express_fee_paise)
   const taxPaise = reEvaluated ? 0 : int(fb.tax_paise ?? toPaise(o.tax_amount))
   const discountPaise = reEvaluated ? 0 : int(fb.discount_paise ?? toPaise(o.discount_amount))
 

@@ -190,7 +190,10 @@ export function computeRecalculatedTotals({ orderRow, lines, confirmedLines, con
 
   const deliveryFeePaise = feeBreakdown.delivery_fee_paise ?? 2900
   const platformFeePaise = feeBreakdown.platform_fee_paise ?? 500
-  const proposedPayableAmountPaise = proposedSubtotalPaise + deliveryFeePaise + platformFeePaise
+  // A chosen express type (Super Express ₹120, …) is part of the final bill. The older single
+  // express-pickup fee has never been, so it stays out.
+  const expressTypeFeePaise = feeBreakdown.express_type ? Number(feeBreakdown.express_fee_paise || 0) : 0
+  const proposedPayableAmountPaise = proposedSubtotalPaise + deliveryFeePaise + platformFeePaise + expressTypeFeePaise
 
   const newFeeBreakdown = {
     ...feeBreakdown,

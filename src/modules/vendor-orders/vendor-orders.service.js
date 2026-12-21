@@ -308,8 +308,10 @@ export class VendorOrdersService {
           [reconRes.rows[0].id]
         ),
       ])
+      const orderFb = typeof order.fee_breakdown === 'string' ? JSON.parse(order.fee_breakdown) : (order.fee_breakdown || {})
       order.latestReconciliation = {
         ...reconRes.rows[0],
+        ...(orderFb.express_type ? { express_type_name: orderFb.express_type.name, express_fee_paise: Number(orderFb.express_fee_paise || 0) } : {}),
         photos: photosRes.rows.map((r) => r.photo_url),
         problems: problemsRes.rows.map((p) => ({
           id: p.id,

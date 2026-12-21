@@ -13,13 +13,14 @@ import { query, getClient } from '../../config/database.js'
 
 const fail = (message, code = 'VALIDATION_ERROR', statusCode = 400) => ({ statusCode, message, code })
 
-const isBps = (v) => Number.isInteger(v) && v >= 0 && v <= 50000
+const isFee = (v) => Number.isInteger(v) && v >= 0 && v <= 10000000
 
 const toDto = (r) => ({
   id: r.id,
   name: r.name,
   description: r.description,
-  surchargeBps: r.surcharge_bps,
+  feePaise: r.fee_paise,
+  surchargeBps: 0,
   turnaroundHours: r.turnaround_hours,
   appliesToPiece: r.applies_to_piece,
   appliesToWeight: r.applies_to_weight,
@@ -31,7 +32,7 @@ const toDto = (r) => ({
 const FIELDS = {
   name: 'name',
   description: 'description',
-  surchargeBps: 'surcharge_bps',
+  feePaise: 'fee_paise',
   turnaroundHours: 'turnaround_hours',
   appliesToPiece: 'applies_to_piece',
   appliesToWeight: 'applies_to_weight',
@@ -50,8 +51,8 @@ function validate(body, { partial }) {
     } else if (key === 'description') {
       if (value !== null && (typeof value !== 'string' || value.length > 200)) throw fail('Description can be up to 200 characters')
       value = value?.trim() || null
-    } else if (key === 'surchargeBps') {
-      if (!isBps(value)) throw fail('Extra charge must be between 0% and 500%')
+    } else if (key === 'feePaise') {
+      if (!isFee(value)) throw fail('Fee must be between ₹0 and ₹100000')
     } else if (key === 'turnaroundHours') {
       if (value !== null && !(Number.isInteger(value) && value > 0 && value <= 720)) throw fail('Delivery time must be 1 to 720 hours')
     } else if (key === 'sortOrder') {
@@ -96,8 +97,8 @@ export class ServiceSpeedsService {
     const data = validate(body, { partial: true })
     const { rows: found } = await query(`SELECT * FROM service_speeds WHERE id = $1`, [id])
     if (!found[0]) throw fail('Service not found', 'SPEED_NOT_FOUND', 404)
-    if (found[0].is_default && (data.surcharge_bps > 0 || data.is_active === false || data.applies_to_piece === false || data.applies_to_weight === false)) {
-      throw fail('The normal service is always available at the normal price', 'DEFAULT_SPEED_LOCKED')
+    if (found[0].is_default && (data.fee_paise > 0 || data.is_active === false || data.applies_to_piece === false || data.applies_to_weight === false)) {
+      throw fail('The normal service is always available and free', 'DEFAULT_SPEED_LOCKED')
     }
     const cols = Object.keys(data)
     try {
@@ -116,23 +117,28 @@ export class ServiceSpeedsService {
     return this.update(id, { isActive: false })
   }
 
-  /** Vendor settings screen: active speeds with this laundry's own choice. */
+  /**
+   * Vendor settings screen: active express types with this laundry's own choice.
+   * A laundry with no choice yet follows the admin's "express pickup available" switch.
+   */
   async listForVendorSettings(vendorId, client = null) {
     const run = client ? client.query.bind(client) : query
     const { rows } = await run(
-      `SELECT s.*, COALESCE(v.enabled, true) AS vendor_enabled, v.surcharge_bps AS vendor_bps
+      `SELECT s.*, v.enabled AS vendor_enabled, v.fee_paise AS vendor_fee,
+              COALESCE(ven.express_pickup_available, false) AS vendor_default_on
          FROM service_speeds s
          LEFT JOIN vendor_service_speeds v ON v.speed_id = s.id AND v.vendor_id = $1
+         LEFT JOIN vendors ven ON ven.id = $1
         WHERE s.is_active
         ORDER BY s.is_default DESC, s.sort_order, s.created_at`,
       [vendorId]
     )
     return rows.map((r) => ({
       ...toDto(r),
-      defaultSurchargeBps: r.surcharge_bps,
-      customSurchargeBps: r.is_default ? null : r.vendor_bps,
-      surchargeBps: r.is_default ? 0 : (r.vendor_bps ?? r.surcharge_bps),
-      enabled: r.is_default ? true : r.vendor_enabled,
+      defaultFeePaise: r.fee_paise,
+      customFeePaise: r.is_default ? null : r.vendor_fee,
+      feePaise: r.is_default ? 0 : (r.vendor_fee ?? r.fee_paise),
+      enabled: r.is_default ? true : (r.vendor_enabled ?? r.vendor_default_on),
     }))
   }
 
@@ -141,32 +147,34 @@ export class ServiceSpeedsService {
     const all = await this.listForVendorSettings(vendorId, client)
     return all
       .filter((s) => s.enabled)
-      .map(({ defaultSurchargeBps: _d, customSurchargeBps: _c, enabled: _e, isActive: _a, ...speed }) => speed)
+      .map(({ defaultFeePaise: _d, customFeePaise: _c, enabled: _e, isActive: _a, ...speed }) => speed)
   }
 
-  /** `enabled` and/or `surchargeBps` (null = back to the admin's percentage). */
+  /** `enabled` and/or `feePaise` (null = back to the admin's amount). */
   async saveVendorSetting(vendorId, speedId, body) {
-    const { enabled, surchargeBps } = body || {}
-    if (enabled === undefined && surchargeBps === undefined) throw fail('Nothing to change')
+    const { enabled, feePaise } = body || {}
+    if (enabled === undefined && feePaise === undefined) throw fail('Nothing to change')
     if (enabled !== undefined && typeof enabled !== 'boolean') throw fail('enabled must be true or false')
-    if (surchargeBps !== undefined && surchargeBps !== null && !isBps(surchargeBps)) throw fail('Extra charge must be between 0% and 500%')
+    if (feePaise !== undefined && feePaise !== null && !isFee(feePaise)) throw fail('Fee must be between ₹0 and ₹100000')
 
     const client = await getClient()
     try {
       await client.query('BEGIN')
       const { rows } = await client.query(`SELECT is_default FROM service_speeds WHERE id = $1 AND is_active`, [speedId])
       if (!rows[0]) throw fail('Service not found', 'SPEED_NOT_FOUND', 404)
-      if (rows[0].is_default) throw fail('The normal service is always available at the normal price', 'DEFAULT_SPEED_LOCKED')
+      if (rows[0].is_default) throw fail('The normal service is always available and free', 'DEFAULT_SPEED_LOCKED')
 
       await client.query(
-        `INSERT INTO vendor_service_speeds (vendor_id, speed_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+        `INSERT INTO vendor_service_speeds (vendor_id, speed_id, enabled)
+         VALUES ($1, $2, COALESCE((SELECT express_pickup_available FROM vendors WHERE id = $1), false))
+         ON CONFLICT DO NOTHING`,
         [vendorId, speedId]
       )
       if (enabled !== undefined) {
         await client.query(`UPDATE vendor_service_speeds SET enabled = $3, updated_at = NOW() WHERE vendor_id = $1 AND speed_id = $2`, [vendorId, speedId, enabled])
       }
-      if (surchargeBps !== undefined) {
-        await client.query(`UPDATE vendor_service_speeds SET surcharge_bps = $3, updated_at = NOW() WHERE vendor_id = $1 AND speed_id = $2`, [vendorId, speedId, surchargeBps])
+      if (feePaise !== undefined) {
+        await client.query(`UPDATE vendor_service_speeds SET fee_paise = $3, updated_at = NOW() WHERE vendor_id = $1 AND speed_id = $2`, [vendorId, speedId, feePaise])
       }
       const all = await this.listForVendorSettings(vendorId, client)
       await client.query('COMMIT')

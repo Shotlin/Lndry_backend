@@ -1,3 +1,4 @@
+import { ServiceSpeedsService } from '../service-speeds/service-speeds.service.js'
 import { randomBytes } from 'node:crypto'
 import { effectiveRadiusKm } from '../discovery/vendor-visibility.js'
 import { getClient } from '../../config/database.js'
@@ -701,8 +702,9 @@ export class OrdersService {
    * pending, since "no pending reconciliation" is a normal order state.
    */
   async getReconciliation(userId, orderId) {
-    const orderRes = await query(`SELECT id FROM orders WHERE id = $1 AND user_id = $2`, [orderId, userId])
+    const orderRes = await query(`SELECT id, fee_breakdown FROM orders WHERE id = $1 AND user_id = $2`, [orderId, userId])
     if (!orderRes.rows[0]) throw { statusCode: 404, message: 'Order not found', code: 'ORDER_NOT_FOUND' }
+    const fb = typeof orderRes.rows[0].fee_breakdown === 'string' ? JSON.parse(orderRes.rows[0].fee_breakdown) : (orderRes.rows[0].fee_breakdown || {})
 
     const reconRes = await query(
       `SELECT * FROM order_reconciliations
@@ -713,7 +715,11 @@ export class OrdersService {
     const reconciliation = reconRes.rows[0]
     if (!reconciliation) return null
 
-    return this._attachReconciliationPhotos(reconciliation)
+    const withPhotos = await this._attachReconciliationPhotos(reconciliation)
+    // The express type the customer chose at checkout, so the bill can show it as its own line.
+    return fb.express_type
+      ? { ...withPhotos, express_type_name: fb.express_type.name, express_fee_paise: Number(fb.express_fee_paise || 0) }
+      : withPhotos
   }
 
   /**
@@ -1512,7 +1518,7 @@ export class OrdersService {
     }
   }
 
-  async _buildDraftFeeBreakdown({ quote, vendor, distanceKm, couponDiscount = 0, isExpressPickup = false, assisted = false }) {
+  async _buildDraftFeeBreakdown({ quote, vendor, distanceKm, couponDiscount = 0, isExpressPickup = false, assisted = false, expressType = null }) {
     const subtotalPaise = Number(quote.estimate_paise || 0)
     const subtotalRupees = this._paiseToRupees(subtotalPaise)
     const { config: resolvedConfig, source } = await this.feeSettingsService.resolveForShop(quote.vendor_id)
@@ -1540,7 +1546,7 @@ export class OrdersService {
     )
     const taxPaise = this._rupeesToPaise(canonical.tax)
     const discountPaise = this._rupeesToPaise(canonical.couponDiscount)
-    const expressFeePaise = isExpressPickup ? Number(config.express_pickup_fee_paise || 0) : 0
+    const expressFeePaise = isExpressPickup ? (expressType ? Number(expressType.fee_paise) : Number(config.express_pickup_fee_paise || 0)) : 0
     const totalPayablePaise =
       subtotalPaise + deliveryFeePaise + platformFeePaise + taxPaise + expressFeePaise - discountPaise
 
@@ -1550,6 +1556,7 @@ export class OrdersService {
       platform_fee_paise: platformFeePaise,
       tax_paise: taxPaise,
       express_fee_paise: expressFeePaise,
+      ...(expressType ? { express_type: expressType } : {}),
       discount_paise: discountPaise,
       total_payable_paise: totalPayablePaise,
       pricing_source: source,
@@ -1591,7 +1598,8 @@ export class OrdersService {
     const addressId = body.addressId || body.address_id
     const slotId = body.slotId || body.slot_id
     const couponCode = body.couponCode || body.coupon_code
-    const isExpressPickup = !!(body.isExpressPickup || body.is_express_pickup)
+    const expressTypeId = body.expressTypeId || body.express_type_id || null
+    const isExpressPickup = !!(body.isExpressPickup || body.is_express_pickup || expressTypeId)
 
     if (!isExpressPickup && !slotId) {
       return { success: false, message: 'slot_id is required unless this is an express pickup', code: 'SLOT_REQUIRED' }
@@ -1642,7 +1650,17 @@ export class OrdersService {
     if (!vendor || !vendor.is_active || vendor.status !== 'APPROVED' || !vendor.vendor_approved || !vendor.account_enabled || !vendor.marketplace_published) {
       return { success: false, message: 'Vendor is not available for service', code: 'VENDOR_UNAVAILABLE' }
     }
-    if (isExpressPickup && !vendor.express_pickup_available) {
+    // A named express type (Premium Express, Super Express, …) is offered only if this
+    // laundry has it switched on; it is charged at the laundry's own amount.
+    let expressType = null
+    if (expressTypeId) {
+      const offered = await new ServiceSpeedsService().listEffective(quote.vendor_id)
+      const found = offered.find((t) => t.id === expressTypeId && !t.isDefault)
+      if (!found) {
+        return { success: false, message: 'This express option is not available for this vendor', code: 'EXPRESS_PICKUP_UNAVAILABLE' }
+      }
+      expressType = { id: found.id, name: found.name, fee_paise: found.feePaise }
+    } else if (isExpressPickup && !vendor.express_pickup_available) {
       return { success: false, message: 'Express pickup is not available for this vendor', code: 'EXPRESS_PICKUP_UNAVAILABLE' }
     }
 
@@ -1793,6 +1811,7 @@ export class OrdersService {
         quote, vendor, distanceKm: distance,
         couponDiscount: appliedCouponDiscount + extraDiscount,
         isExpressPickup,
+        expressType,
       })
       const feeToWaivePaise = isExpressPickup
         ? preReferralBreakdown.express_fee_paise
@@ -1812,6 +1831,7 @@ export class OrdersService {
       couponDiscount: appliedCouponDiscount + extraDiscount,
       isExpressPickup,
       assisted: isAssisted,
+      expressType,
     })
     const payableAmount = feeBreakdown.total_payable_paise
 

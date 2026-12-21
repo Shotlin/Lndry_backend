@@ -74,7 +74,7 @@ export function onlineMoney(order) {
   const subtotalPaise = order.lines_paise != null ? int(order.lines_paise) : toPaise(order.subtotal)
   const deliveryPaise = int(fb.delivery_fee_paise ?? toPaise(order.delivery_fee))
   const platformPaise = int(fb.platform_fee_paise ?? toPaise(Number(order.platform_fee || 0) + Number(order.handling_fee || 0)))
-  const expressPaise = reEvaluated ? 0 : int(fb.express_fee_paise)
+  const expressPaise = reEvaluated && !fb.express_type ? 0 : int(fb.express_fee_paise)
   const taxPaise = reEvaluated ? 0 : int(fb.tax_paise ?? toPaise(order.tax_amount))
   const discountPaise = reEvaluated ? 0 : int(fb.discount_paise ?? toPaise(order.discount_amount))
   const chargesPaise = deliveryPaise + platformPaise + expressPaise
