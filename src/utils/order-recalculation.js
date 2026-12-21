@@ -46,7 +46,7 @@
 // Units priced by a continuous measurement rather than a discrete count —
 // corrected via an exact decimal (kg or sq ft), never a rounded whole
 // number. Anything else (e.g. 'piece'/'item') is a discrete count.
-const CONTINUOUS_UNITS = new Set(['kg', 'sqft'])
+export const CONTINUOUS_UNITS = new Set(['kg', 'sqft'])
 
 /**
  * @param {object} params
@@ -176,6 +176,14 @@ export function computeRecalculatedTotals({ orderRow, lines, confirmedLines, con
       is_weight_adjustment: CONTINUOUS_UNITS.has((newLine.unit || '').toLowerCase()),
       is_reclassified: false,
       is_new: true,
+      ...(newLine.baseRatePaise !== undefined && {
+        base_rate_paise: newLine.baseRatePaise,
+        service_speed_id: newLine.serviceSpeedId,
+        service_speed_name: newLine.serviceSpeedName,
+        speed_surcharge_bps: newLine.speedSurchargeBps,
+        garments: newLine.garments,
+        note: newLine.note,
+      }),
     })
   }
 

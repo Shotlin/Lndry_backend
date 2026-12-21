@@ -542,7 +542,9 @@ export class OrdersRepository {
               COALESCE(rate_paise / 100.0, price) AS price,
               COALESCE(confirmed_quantity, quantity) AS quantity,
               COALESCE(total_paise / 100.0, total) AS total,
-              shop_product_id, vendor_id
+              shop_product_id, vendor_id,
+              service_speed_name, speed_surcharge_bps, garment_breakdown, note,
+              measured_quantity::float8 AS measured_quantity
        FROM order_lines
        WHERE order_id = $1
        ORDER BY created_at ASC`,

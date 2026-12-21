@@ -81,6 +81,20 @@ export class VendorOrdersController {
     }
   }
 
+  async previewReconciliation(request, reply) {
+    try {
+      const result = await this.service.proposeReconciliation(
+        request.user.id,
+        request.params.orderId,
+        request.body,
+        { dryRun: true }
+      )
+      return reply.send(success(result, 'Bill priced'))
+    } catch (err) {
+      return reply.code(err.statusCode || 500).send(error(err.message, err.code || 'INTERNAL_ERROR'))
+    }
+  }
+
   async assignRider(request, reply) {
     try {
       const result = await this.service.assignSpecificEmployee(

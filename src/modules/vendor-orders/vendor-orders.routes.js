@@ -205,7 +205,7 @@ export default async function vendorOrdersRoutes(fastify) {
 
   // POST /:orderId/reconcile — Vendor's authoritative recalculation, staged
   // pending customer approval (does not apply immediately)
-  fastify.post('/:orderId/reconcile', {
+  const reconcileOptions = {
     preHandler: [requireVendorPermission('shop_orders.reevaluate')],
     schema: {
       tags: ['Vendor Orders'],
@@ -249,7 +249,23 @@ export default async function vendorOrdersRoutes(fastify) {
               required: ['garment_type_id', 'quantity'],
               properties: {
                 garment_type_id: { type: 'string', format: 'uuid' },
-                quantity: { type: 'number', exclusiveMinimum: 0 }
+                quantity: { type: 'number', exclusiveMinimum: 0 },
+                // Regular when omitted. Priced server-side.
+                service_speed_id: { type: 'string', format: 'uuid' },
+                // What is inside a weighed bag.
+                garments: {
+                  type: 'array',
+                  maxItems: 60,
+                  items: {
+                    type: 'object',
+                    required: ['name', 'count'],
+                    properties: {
+                      name: { type: 'string', maxLength: 60 },
+                      count: { type: 'integer', minimum: 1, maximum: 999 }
+                    }
+                  }
+                },
+                note: { type: 'string', maxLength: 200 }
               }
             }
           },
@@ -295,5 +311,12 @@ export default async function vendorOrdersRoutes(fastify) {
         }
       }
     }
-  }, controller.proposeReconciliation.bind(controller))
+  }
+  fastify.post('/:orderId/reconcile', reconcileOptions, controller.proposeReconciliation.bind(controller))
+
+  // POST /:orderId/reconcile/preview — the same checks and pricing, nothing saved.
+  fastify.post('/:orderId/reconcile/preview', {
+    ...reconcileOptions,
+    schema: { ...reconcileOptions.schema, summary: 'Price a bill without sending it' },
+  }, controller.previewReconciliation.bind(controller))
 }

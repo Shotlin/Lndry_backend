@@ -8,6 +8,7 @@ import { HelpFaqsRepository } from '../admin/help-faqs/help-faqs.repository.js'
 import { publicFaqsSchema } from '../admin/help-faqs/help-faqs.schema.js'
 import { customerAccountDeletionRoutes } from '../admin/account-deletion/account-deletion.routes.js'
 import { AssistedBookingService } from '../admin/assisted-booking/assisted-booking.service.js'
+import { ServiceSpeedsService } from '../service-speeds/service-speeds.service.js'
 import { publicAssistedBookingSchema } from '../admin/assisted-booking/assisted-booking.schema.js'
 
 export default async function customerRoutes(fastify) {
@@ -45,6 +46,16 @@ export default async function customerRoutes(fastify) {
       'FAQs fetched successfully'
     ))
   })
+
+  // GET /service-speeds?vendor_id= — the speeds (Regular, Premium Express, …)
+  // this laundry offers, at its own percentages. Public like the vendor page.
+  const serviceSpeedsService = new ServiceSpeedsService()
+  fastify.get('/service-speeds', {
+    schema: { querystring: { type: 'object', properties: { vendor_id: { type: 'string', format: 'uuid' } } } },
+  }, async (request, reply) => reply.code(200).send(success(
+    { speeds: await serviceSpeedsService.listEffective(request.query.vendor_id || null) },
+    'Service speeds fetched successfully'
+  )))
 
   // GET /assisted-booking?vendor_id= — is "Book With Expert Check" offered for
   // this laundry, and the admin-editable wording for it (dashboard → Categories

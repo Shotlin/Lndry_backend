@@ -773,6 +773,9 @@ export const buildApp = async () => {
 
   // Counter settings kept on the server (service units, order series, message templates, zones, ...),
   // vendor-private customer details, and spreadsheet imports — migration 150.
+  const { default: vendorServiceSpeedsRoutes } = await import('./modules/service-speeds/vendor-service-speeds.routes.js')
+  await app.register(vendorServiceSpeedsRoutes, { prefix: '/api/v1/vendor/service-speeds' })
+
   const { default: vendorPosSettingsRoutes } = await import('./modules/vendor-pos-settings/vendor-pos-settings.routes.js')
   await app.register(vendorPosSettingsRoutes, { prefix: '/api/v1/vendor/pos-settings' })
   const { default: vendorCustomerProfilesRoutes } = await import('./modules/vendor-customer-profiles/vendor-customer-profiles.routes.js')

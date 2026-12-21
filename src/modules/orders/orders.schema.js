@@ -12,6 +12,15 @@ const orderItemSchema = {
     unit: { type: 'string' },
     total: { type: 'number' },
     thumbnailUrl: { type: ['string', 'null'] },
+    // Undeclared fields are dropped from responses, so the bill details are listed.
+    service_speed_name: { type: ['string', 'null'] },
+    speed_surcharge_bps: { type: ['integer', 'null'] },
+    measured_quantity: { type: ['number', 'null'] },
+    garment_breakdown: {
+      type: ['array', 'null'],
+      items: { type: 'object', properties: { name: { type: 'string' }, count: { type: 'integer' } } },
+    },
+    note: { type: ['string', 'null'] },
   },
 }
 

@@ -19,6 +19,14 @@ export const INVOICE_SCHEMA_VERSION = 1
 /** Units priced by a continuous measurement (see utils/order-recalculation.js). */
 const CONTINUOUS_UNITS = new Set(['kg', 'sqft'])
 
+/** "Wash & Steam Iron · Premium Express (5 Shirt, 3 Pant)" */
+function describeLine(l) {
+  const speed = l.speed_surcharge_bps > 0 && l.service_speed_name ? ` · ${l.service_speed_name}` : ''
+  const garments = parseJson(l.garment_breakdown, []) || []
+  const inside = garments.length ? ` (${garments.map((g) => `${g.count} ${g.name}`).join(', ')})` : ''
+  return `${l.name}${speed}${inside}`
+}
+
 const toPaise = (rupees) => Math.round(Number(rupees || 0) * 100)
 const int = (value) => Math.round(Number(value || 0))
 
@@ -199,7 +207,8 @@ async function buildFromOrder(ref) {
 
   const [linesRes, paymentsRes, customer, vendor, company] = await Promise.all([
     query(
-      `SELECT name, unit, price, quantity, total, rate_paise, total_paise, confirmed_quantity
+      `SELECT name, unit, price, quantity, total, rate_paise, total_paise, confirmed_quantity,
+              service_speed_name, speed_surcharge_bps, measured_quantity, garment_breakdown
          FROM order_lines WHERE order_id = $1 ORDER BY created_at ASC`,
       [o.id]
     ),
@@ -224,9 +233,9 @@ async function buildFromOrder(ref) {
     // measurement is amount / rate (see order-recalculation.js).
     const quantity =
       CONTINUOUS_UNITS.has(unit) && ratePaise > 0
-        ? amountPaise / ratePaise
+        ? (l.measured_quantity != null ? Number(l.measured_quantity) : amountPaise / ratePaise)
         : Number(l.confirmed_quantity ?? l.quantity ?? 1)
-    return { description: l.name, unit, quantity, ratePaise, amountPaise }
+    return { description: describeLine(l), unit, quantity, ratePaise, amountPaise }
   })
   if (lines.length === 0) {
     lines = parseJson(o.items, []).map((it) => {

@@ -42,6 +42,7 @@ import adminHelpFaqsRoutes from './help-faqs/help-faqs.routes.js'
 import adminAccountDeletionRoutes from './account-deletion/account-deletion.routes.js'
 import { adminInvoicesRoutes } from '../invoices/invoices.routes.js'
 import adminAssistedBookingRoutes from './assisted-booking/assisted-booking.routes.js'
+import adminServiceSpeedsRoutes from '../service-speeds/admin-service-speeds.routes.js'
 import adminAppReleasesRoutes from './app-releases/app-releases.routes.js'
 import { adminBlogRoutes } from '../blog/blog.routes.js'
 
@@ -142,6 +143,7 @@ export default async function adminRoutes(fastify) {
   fastify.register(adminAccountDeletionRoutes, { prefix: '/account-deletion-requests' })
   fastify.register(adminInvoicesRoutes, { prefix: '/invoices' })
   fastify.register(adminAssistedBookingRoutes, { prefix: '/assisted-booking' })
+  fastify.register(adminServiceSpeedsRoutes, { prefix: '/service-speeds' })
   fastify.register(adminAppReleasesRoutes, { prefix: '/app-releases' })
   fastify.register(adminBlogRoutes, { prefix: '/blog' })
 }

@@ -775,17 +775,23 @@ export class OrdersService {
           await client.query(
             `INSERT INTO order_lines (
                order_id, garment_type_id, name, unit, rate_paise,
-               estimated_quantity, confirmed_quantity, quantity, price, total_paise, total
-             ) VALUES ($1, $2, $3, $4, $5, $6, $6, $6, ($7::numeric / 100), $8, ($9::numeric / 100))`,
-            [orderId, change.proposed_garment_type_id, change.proposed_name, change.proposed_unit, change.proposed_rate_paise, storedQuantity, change.proposed_rate_paise, change.proposed_total_paise, change.proposed_total_paise]
+               estimated_quantity, confirmed_quantity, quantity, price, total_paise, total,
+               base_rate_paise, service_speed_id, service_speed_name, speed_surcharge_bps,
+               measured_quantity, garment_breakdown, note
+             ) VALUES ($1, $2, $3, $4, $5, $6, $6, $6, ($7::numeric / 100), $8, ($9::numeric / 100),
+               $10, (SELECT id FROM service_speeds WHERE id = $11), $12, $13, $14, $15, $16)`,
+            [orderId, change.proposed_garment_type_id, change.proposed_name, change.proposed_unit, change.proposed_rate_paise, storedQuantity, change.proposed_rate_paise, change.proposed_total_paise, change.proposed_total_paise,
+              change.base_rate_paise ?? null, change.service_speed_id ?? null, change.service_speed_name ?? null, change.speed_surcharge_bps ?? null,
+              change.is_weight_adjustment ? change.proposed_quantity : null,
+              change.garments?.length ? JSON.stringify(change.garments) : null, change.note ?? null]
           )
         } else if (change.is_weight_adjustment) {
           await client.query(
             `UPDATE order_lines
              SET confirmed_quantity = 1, total_paise = $1, total = ($2::numeric / 100),
-                 garment_type_id = $3, name = $4, unit = $5, rate_paise = $6
+                 garment_type_id = $3, name = $4, unit = $5, rate_paise = $6, measured_quantity = $8
              WHERE id = $7`,
-            [change.proposed_total_paise, change.proposed_total_paise, change.proposed_garment_type_id, change.proposed_name, change.proposed_unit, change.proposed_rate_paise, change.order_line_id]
+            [change.proposed_total_paise, change.proposed_total_paise, change.proposed_garment_type_id, change.proposed_name, change.proposed_unit, change.proposed_rate_paise, change.order_line_id, change.proposed_quantity]
           )
         } else {
           await client.query(
@@ -794,6 +800,17 @@ export class OrdersService {
                  garment_type_id = $4, name = $5, unit = $6, rate_paise = $7
              WHERE id = $8`,
             [change.proposed_quantity, change.proposed_total_paise, change.proposed_total_paise, change.proposed_garment_type_id, change.proposed_name, change.proposed_unit, change.proposed_rate_paise, change.order_line_id]
+          )
+        }
+        // A line moved to another service is priced afresh without a speed,
+        // so the old speed and bag contents no longer describe it.
+        if (!change.is_new && change.is_reclassified) {
+          await client.query(
+            `UPDATE order_lines
+                SET base_rate_paise = NULL, service_speed_id = NULL, service_speed_name = NULL,
+                    speed_surcharge_bps = NULL, garment_breakdown = NULL
+              WHERE id = $1`,
+            [change.order_line_id]
           )
         }
       }

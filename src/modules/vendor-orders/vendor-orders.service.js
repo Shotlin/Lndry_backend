@@ -1,9 +1,10 @@
+import { ServiceSpeedsService } from '../service-speeds/service-speeds.service.js'
 import { query, getClient } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
 import { ORDER_STATUSES, validateTransition, recordOrderEvent } from '../../utils/state-machine.js'
 import { OrderOtpService } from '../order-otp/order-otp.service.js'
 import { orderQueue } from '../../config/bullmq.js'
-import { computeRecalculatedTotals } from '../../utils/order-recalculation.js'
+import { computeRecalculatedTotals, CONTINUOUS_UNITS } from '../../utils/order-recalculation.js'
 import { NotificationsRepository } from '../notifications/notifications.repository.js'
 import { NotificationsService } from '../notifications/notifications.service.js'
 import { FeeSettingsService } from '../fee-settings/fee-settings.service.js'
@@ -31,6 +32,49 @@ function round2(value) {
  * - Auto-assign pickup employees on VENDOR_ACCEPTED
  * - Auto-assign delivery employees on PACKED
  */
+/** One newly billed line: its speed priced in, with the bag contents and note. */
+function buildBillLine(rate, line, speeds) {
+  const unit = String(rate.unit || 'piece').toLowerCase()
+  const byWeight = CONTINUOUS_UNITS.has(unit)
+  if (!byWeight && !Number.isInteger(line.quantity)) {
+    throw { statusCode: 400, message: `${rate.name} is billed per piece, so the quantity must be a whole number`, code: 'VALIDATION_ERROR' }
+  }
+
+  const speed = line.service_speed_id
+    ? speeds.find((s) => s.id === line.service_speed_id)
+    : speeds.find((s) => s.isDefault)
+  if (line.service_speed_id && !(speed && (byWeight ? speed.appliesToWeight : speed.appliesToPiece))) {
+    throw { statusCode: 400, message: `That service speed is not available for ${rate.name}`, code: 'SPEED_NOT_AVAILABLE' }
+  }
+
+  const counts = new Map()
+  for (const g of line.garments || []) {
+    const name = String(g?.name || '').trim()
+    if (!name || name.length > 60 || !Number.isInteger(g.count) || g.count < 1 || g.count > 999) {
+      throw { statusCode: 400, message: 'Each garment needs a name and a count from 1 to 999', code: 'VALIDATION_ERROR' }
+    }
+    counts.set(name, (counts.get(name) || 0) + g.count)
+  }
+  if (counts.size > 0 && !byWeight) {
+    throw { statusCode: 400, message: 'A garment list is only for items billed by weight or area', code: 'VALIDATION_ERROR' }
+  }
+
+  const surchargeBps = speed?.surchargeBps ?? 0
+  return {
+    garmentTypeId: rate.garment_type_id,
+    name: rate.name,
+    unit: rate.unit,
+    ratePaise: Math.round((rate.rate_paise * (10000 + surchargeBps)) / 10000),
+    quantity: line.quantity,
+    baseRatePaise: rate.rate_paise,
+    serviceSpeedId: speed?.id ?? null,
+    serviceSpeedName: speed?.name ?? null,
+    speedSurchargeBps: surchargeBps,
+    garments: [...counts].map(([name, count]) => ({ name, count })),
+    note: typeof line.note === 'string' && line.note.trim() ? line.note.trim().slice(0, 200) : null,
+  }
+}
+
 export class VendorOrdersService {
   constructor({ fastify, otpService } = {}) {
     this.fastify = fastify || null
@@ -625,7 +669,7 @@ export class VendorOrdersService {
    * RECONCILIATION_PENDING until the customer explicitly accepts or rejects
    * it (see OrdersService.acceptReconciliation/rejectReconciliation).
    */
-  async proposeReconciliation(userId, orderId, body) {
+  async proposeReconciliation(userId, orderId, body, { dryRun = false } = {}) {
     const vendor = await this._resolveVendorId(userId)
     if (!vendor) throw { statusCode: 403, message: 'Not a vendor', code: 'NOT_VENDOR' }
 
@@ -681,7 +725,7 @@ export class VendorOrdersService {
       // *choosing* the services rather than disputing anything — there is no
       // problem to evidence. (Photos / problem reports are still accepted.)
       const isAssistedSelection = order.booking_type === 'ASSISTED' && linesRes.rows.length === 0
-      if (!isAssistedSelection && !hasGeneralPhotos && !hasProblemReports) {
+      if (!dryRun && !isAssistedSelection && !hasGeneralPhotos && !hasProblemReports) {
         throw { statusCode: 400, message: 'At least one photo_urls entry or problems[] report is required', code: 'VALIDATION_ERROR' }
       }
 
@@ -732,18 +776,17 @@ export class VendorOrdersService {
           })
         }
 
+        // Speeds are priced here, from this laundry's own settings — the
+        // app sends only which speed, never a price.
+        const speeds = requestedNewLinesArr.length > 0
+          ? await new ServiceSpeedsService().listEffective(vendor.vendorId, client)
+          : []
         for (const line of requestedNewLinesArr) {
           const rate = rateByGarmentTypeId.get(line.garment_type_id)
           if (!rate) {
             throw { statusCode: 400, message: 'One or more selected services are not available for this vendor', code: 'SERVICE_NOT_AVAILABLE' }
           }
-          newLines.push({
-            garmentTypeId: rate.garment_type_id,
-            name: rate.name,
-            unit: rate.unit,
-            ratePaise: rate.rate_paise,
-            quantity: line.quantity,
-          })
+          newLines.push(buildBillLine(rate, line, speeds))
         }
       }
 
@@ -794,6 +837,19 @@ export class VendorOrdersService {
         reclassifications,
         newLines,
       })
+
+      // Preview: the same checks and the same arithmetic as sending, with
+      // nothing written, so the total the laundry reviews cannot drift.
+      if (dryRun) {
+        await client.query('ROLLBACK')
+        return {
+          orderId,
+          previous_payable_amount_paise: computed.previousPayableAmountPaise,
+          proposed_subtotal_paise: computed.proposedSubtotalPaise,
+          proposed_payable_amount_paise: computed.proposedPayableAmountPaise,
+          line_changes: computed.lineChanges,
+        }
+      }
 
       let reconciliationId
       try {
