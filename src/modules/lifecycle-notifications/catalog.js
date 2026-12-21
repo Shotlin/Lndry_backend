@@ -89,8 +89,8 @@ export const LIFECYCLE_EVENTS = {
   REEVALUATION_REVIEW: {
     group: 'Customer', label: 'Re-evaluation — approval needed', trigger: 'Laundry changes the final quantity / price',
     recipient: 'CUSTOMER', link: 'order_approval', placeholders: BASE,
-    title: 'Review your updated laundry details',
-    body: '{{vendorName}} updated the final quantity or items. Please review and approve the revised order.',
+    title: 'Your bill is ready: ₹{{amount}}',
+    body: '{{vendorName}} has added the services and prices for your clothes. Please review and approve to start cleaning.',
   },
   PROCESSING_STARTED: {
     group: 'Customer', label: 'Processing started', trigger: 'Cleaning begins',

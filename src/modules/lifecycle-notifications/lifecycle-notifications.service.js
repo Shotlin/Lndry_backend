@@ -92,6 +92,16 @@ export class LifecycleNotificationService {
         extra.remainingPaise = due
       }
       const dedupe = rule.perReconciliation ? await this._reconciliationKey(orderId) : 'once'
+      if (rule.perReconciliation) {
+        // The bill the laundry just sent: show its total in the message.
+        try {
+          const { rows } = await this.query(
+            `SELECT proposed_payable_amount_paise FROM order_reconciliations WHERE order_id = $1 ORDER BY created_at DESC LIMIT 1`,
+            [orderId]
+          )
+          if (rows[0]?.proposed_payable_amount_paise != null) extra.amountPaise = Number(rows[0].proposed_payable_amount_paise)
+        } catch { /* wording falls back to the order total */ }
+      }
       out.push(...await this.emit(rule.event, { orderId, dedupe, extra }))
     }
     return out
