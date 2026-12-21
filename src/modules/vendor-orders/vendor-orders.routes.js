@@ -314,6 +314,17 @@ export default async function vendorOrdersRoutes(fastify) {
   }
   fastify.post('/:orderId/reconcile', reconcileOptions, controller.proposeReconciliation.bind(controller))
 
+  // POST /:orderId/reconcile/withdraw — take back a bill the customer has not answered yet
+  fastify.post('/:orderId/reconcile/withdraw', {
+    preHandler: [requireVendorPermission('shop_orders.reevaluate')],
+    schema: {
+      tags: ['Vendor Orders'],
+      summary: 'Take back a bill that is waiting for the customer, to correct and resend it',
+      security: [{ bearerAuth: [] }],
+      params: orderIdParams,
+    },
+  }, controller.withdrawReconciliation.bind(controller))
+
   // POST /:orderId/reconcile/preview — the same checks and pricing, nothing saved.
   fastify.post('/:orderId/reconcile/preview', {
     ...reconcileOptions,

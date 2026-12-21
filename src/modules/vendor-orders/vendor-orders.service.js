@@ -67,6 +67,7 @@ function buildBillLine(rate, line, speeds) {
     ratePaise: Math.round((rate.rate_paise * (10000 + surchargeBps)) / 10000),
     quantity: line.quantity,
     baseRatePaise: rate.rate_paise,
+    imageUrl: rate.image_url || null,
     serviceSpeedId: speed?.id ?? null,
     serviceSpeedName: speed?.name ?? null,
     speedSurchargeBps: surchargeBps,
@@ -750,10 +751,12 @@ export class VendorOrdersService {
       const newLines = []
       if (requestedGarmentTypeIds.length > 0) {
         const ratesRes = await client.query(
-          `SELECT vsr.rate_paise, gt.id AS garment_type_id, gt.name, gt.unit
+          `SELECT vsr.rate_paise, gt.id AS garment_type_id, gt.name, gt.unit,
+                  COALESCE(gt.images[1], sc.image_url) AS image_url
            FROM vendor_service_rates vsr
            JOIN vendor_services vs ON vsr.vendor_service_id = vs.id
            JOIN garment_types gt ON vsr.garment_type_id = gt.id
+           LEFT JOIN service_categories sc ON sc.id = gt.category_id
            WHERE vs.vendor_id = $1 AND vsr.garment_type_id = ANY($2::uuid[])
              AND vsr.is_active = true AND vs.deleted_at IS NULL AND vs.approval_status = 'APPROVED' AND gt.is_active = true`,
           [vendor.vendorId, requestedGarmentTypeIds]
@@ -942,6 +945,76 @@ export class VendorOrdersService {
         previous_payable_amount_paise: computed.previousPayableAmountPaise,
         proposed_payable_amount_paise: computed.proposedPayableAmountPaise,
       }
+    } catch (err) {
+      await client.query('ROLLBACK')
+      throw err
+    } finally {
+      client.release()
+    }
+  }
+
+  /**
+   * The laundry spotted a mistake in a bill the customer has not answered yet:
+   * take it back so it can be corrected and sent again. The pending proposal is
+   * closed (REJECTED, with no customer decision) and the order goes to the same
+   * state a customer rejection leaves it in, from which the existing re-submit
+   * path works. Written directly — not through recordOrderEvent — so nobody is
+   * notified that the customer "rejected" something they never saw decided.
+   */
+  async withdrawReconciliation(userId, orderId) {
+    const vendor = await this._resolveVendorId(userId)
+    if (!vendor) throw { statusCode: 403, message: 'Not a vendor', code: 'NOT_VENDOR' }
+
+    const client = await getClient()
+    try {
+      await client.query('BEGIN')
+      const { rows } = await client.query(
+        `SELECT id, status, user_id FROM orders WHERE id = $1 AND vendor_id = $2 FOR UPDATE`,
+        [orderId, vendor.vendorId]
+      )
+      const order = rows[0]
+      if (!order) throw { statusCode: 404, message: 'Order not found', code: 'ORDER_NOT_FOUND' }
+      if (order.status !== ORDER_STATUSES.RECONCILIATION_PENDING) {
+        throw { statusCode: 409, message: 'This bill is no longer waiting for the customer (they may have just answered it).', code: 'NOT_AWAITING_CUSTOMER' }
+      }
+
+      const upd = await client.query(
+        `UPDATE order_reconciliations SET status = 'REJECTED', updated_at = NOW()
+          WHERE order_id = $1 AND status = 'PENDING_CUSTOMER' RETURNING id`,
+        [orderId]
+      )
+      if (!upd.rows[0]) throw { statusCode: 409, message: 'There is no bill waiting for the customer', code: 'NOT_AWAITING_CUSTOMER' }
+
+      await client.query(
+        `UPDATE orders SET status = $1, updated_at = NOW() WHERE id = $2`,
+        [ORDER_STATUSES.RECONCILIATION_DISPUTED, orderId]
+      )
+      const note = 'Laundry took back the bill to correct it'
+      await client.query(
+        `INSERT INTO order_events (order_id, old_status, new_status, actor_id, actor_role, note, timestamp)
+         VALUES ($1, $2, $3, $4, $5, $6, NOW())`,
+        [orderId, ORDER_STATUSES.RECONCILIATION_PENDING, ORDER_STATUSES.RECONCILIATION_DISPUTED, userId, vendor.role, note]
+      )
+      await client.query(
+        `INSERT INTO order_status_history (order_id, from_status, to_status, changed_by, note, changed_at)
+         VALUES ($1, $2, $3, $4, $5, NOW())`,
+        [orderId, ORDER_STATUSES.RECONCILIATION_PENDING, ORDER_STATUSES.RECONCILIATION_DISPUTED, userId, note]
+      )
+      await client.query(
+        `INSERT INTO audit_logs (actor_user_id, actor_role, actor_shop_id, target_type, target_id, action, before, after)
+         VALUES ($1, $2, $3, 'ORDER', $4, 'RECEIPT_RECONCILIATION_WITHDRAWN', $5, $6)`,
+        [userId, vendor.role, vendor.vendorId, orderId, JSON.stringify({ reconciliation_id: upd.rows[0].id }), JSON.stringify({ status: 'RECONCILIATION_DISPUTED' })]
+      )
+      await client.query('COMMIT')
+
+      if (this.fastify?.emitOrderUpdate) {
+        try {
+          this.fastify.emitOrderUpdate(orderId, [order.user_id], { status: ORDER_STATUSES.RECONCILIATION_DISPUTED })
+        } catch (err) {
+          logger.warn({ err: err.message, orderId }, 'Failed to emit order update (non-critical)')
+        }
+      }
+      return { orderId, status: ORDER_STATUSES.RECONCILIATION_DISPUTED }
     } catch (err) {
       await client.query('ROLLBACK')
       throw err

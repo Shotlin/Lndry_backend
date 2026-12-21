@@ -81,6 +81,15 @@ export class VendorOrdersController {
     }
   }
 
+  async withdrawReconciliation(request, reply) {
+    try {
+      const result = await this.service.withdrawReconciliation(request.user.id, request.params.orderId)
+      return reply.send(success(result, 'Bill taken back. You can correct it and send it again.'))
+    } catch (err) {
+      return reply.code(err.statusCode || 500).send(error(err.message, err.code || 'INTERNAL_ERROR'))
+    }
+  }
+
   async previewReconciliation(request, reply) {
     try {
       const result = await this.service.proposeReconciliation(

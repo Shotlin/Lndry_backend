@@ -178,6 +178,7 @@ export function computeRecalculatedTotals({ orderRow, lines, confirmedLines, con
       is_new: true,
       ...(newLine.baseRatePaise !== undefined && {
         base_rate_paise: newLine.baseRatePaise,
+        image_url: newLine.imageUrl ?? null,
         service_speed_id: newLine.serviceSpeedId,
         service_speed_name: newLine.serviceSpeedName,
         speed_surcharge_bps: newLine.speedSurchargeBps,
