@@ -754,7 +754,7 @@ export class VendorOrdersService {
       if (requestedGarmentTypeIds.length > 0) {
         const ratesRes = await client.query(
           `SELECT vsr.rate_paise, gt.id AS garment_type_id, gt.name, gt.unit,
-                  COALESCE(gt.images[1], sc.image_url) AS image_url
+                  COALESCE(gt.images->>0, sc.image_url) AS image_url
            FROM vendor_service_rates vsr
            JOIN vendor_services vs ON vsr.vendor_service_id = vs.id
            JOIN garment_types gt ON vsr.garment_type_id = gt.id
