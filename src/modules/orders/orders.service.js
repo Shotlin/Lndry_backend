@@ -1,3 +1,4 @@
+import { applyExpressChoice, expressSummary } from '../../utils/order-recalculation.js'
 import { ServiceSpeedsService } from '../service-speeds/service-speeds.service.js'
 import { randomBytes } from 'node:crypto'
 import { effectiveRadiusKm } from '../discovery/vendor-visibility.js'
@@ -716,10 +717,9 @@ export class OrdersService {
     if (!reconciliation) return null
 
     const withPhotos = await this._attachReconciliationPhotos(reconciliation)
-    // The express type the customer chose at checkout, so the bill can show it as its own line.
-    return fb.express_type
-      ? { ...withPhotos, express_type_name: fb.express_type.name, express_fee_paise: Number(fb.express_fee_paise || 0) }
-      : withPhotos
+    // Express type on this bill (the laundry's choice, else the one made at checkout), as its own line.
+    const billed = applyExpressChoice(fb, reconciliation.express_type)
+    return { ...withPhotos, ...expressSummary(billed) }
   }
 
   /**
@@ -787,14 +787,14 @@ export class OrdersService {
              ) VALUES ($1, $2, $3, $4, $5, $6, $6, $6, ($7::numeric / 100), $8, ($9::numeric / 100),
                $10, (SELECT id FROM service_speeds WHERE id = $11), $12, $13, $14, $15, $16)`,
             [orderId, change.proposed_garment_type_id, change.proposed_name, change.proposed_unit, change.proposed_rate_paise, storedQuantity, change.proposed_rate_paise, change.proposed_total_paise, change.proposed_total_paise,
-              change.base_rate_paise ?? null, change.service_speed_id ?? null, change.service_speed_name ?? null, change.speed_surcharge_bps ?? null,
+              change.base_rate_paise ?? null, change.is_express === false ? null : change.service_speed_id ?? null, change.is_express === false ? null : change.service_speed_name ?? null, change.speed_surcharge_bps ?? null,
               change.is_weight_adjustment ? change.proposed_quantity : null,
               change.garments?.length ? JSON.stringify(change.garments) : null, change.note ?? null]
           )
         } else if (change.is_weight_adjustment) {
           await client.query(
             `UPDATE order_lines
-             SET confirmed_quantity = 1, total_paise = $1, total = ($2::numeric / 100),
+             SET confirmed_quantity = CASE WHEN $8::numeric = 0 THEN 0 ELSE 1 END, total_paise = $1, total = ($2::numeric / 100),
                  garment_type_id = $3, name = $4, unit = $5, rate_paise = $6, measured_quantity = $8
              WHERE id = $7`,
             [change.proposed_total_paise, change.proposed_total_paise, change.proposed_garment_type_id, change.proposed_name, change.proposed_unit, change.proposed_rate_paise, change.order_line_id, change.proposed_quantity]
@@ -802,10 +802,21 @@ export class OrdersService {
         } else {
           await client.query(
             `UPDATE order_lines
-             SET confirmed_quantity = $1, quantity = $1, total_paise = $2, total = ($3::numeric / 100),
+             SET confirmed_quantity = $1, quantity = GREATEST($1::int, 1), total_paise = $2, total = ($3::numeric / 100),
                  garment_type_id = $4, name = $5, unit = $6, rate_paise = $7
              WHERE id = $8`,
             [change.proposed_quantity, change.proposed_total_paise, change.proposed_total_paise, change.proposed_garment_type_id, change.proposed_name, change.proposed_unit, change.proposed_rate_paise, change.order_line_id]
+          )
+        }
+        // Clothes from the order that were sorted into a speed group.
+        if (!change.is_new && change.is_express !== undefined) {
+          await client.query(
+            `UPDATE order_lines
+                SET service_speed_id = (SELECT id FROM service_speeds WHERE id = $1), service_speed_name = $2,
+                    garment_breakdown = $3, note = COALESCE($4, note)
+              WHERE id = $5`,
+            [change.is_express ? change.service_speed_id : null, change.is_express ? change.service_speed_name : null,
+              change.garments?.length ? JSON.stringify(change.garments) : null, change.note ?? null, change.order_line_id]
           )
         }
         // A line moved to another service is priced afresh without a speed,
@@ -825,7 +836,7 @@ export class OrdersService {
         ? JSON.parse(order.fee_breakdown)
         : (order.fee_breakdown || {})
       const newFeeBreakdown = {
-        ...feeBreakdown,
+        ...applyExpressChoice(feeBreakdown, reconciliation.express_type),
         subtotal_paise: reconciliation.proposed_subtotal_paise,
         original_subtotal_paise: reconciliation.previous_subtotal_paise,
       }
@@ -1518,7 +1529,7 @@ export class OrdersService {
     }
   }
 
-  async _buildDraftFeeBreakdown({ quote, vendor, distanceKm, couponDiscount = 0, isExpressPickup = false, assisted = false, expressType = null }) {
+  async _buildDraftFeeBreakdown({ quote, vendor, distanceKm, couponDiscount = 0, isExpressPickup = false, assisted = false, expressType = null, separateExpress = false }) {
     const subtotalPaise = Number(quote.estimate_paise || 0)
     const subtotalRupees = this._paiseToRupees(subtotalPaise)
     const { config: resolvedConfig, source } = await this.feeSettingsService.resolveForShop(quote.vendor_id)
@@ -1546,7 +1557,10 @@ export class OrdersService {
     )
     const taxPaise = this._rupeesToPaise(canonical.tax)
     const discountPaise = this._rupeesToPaise(canonical.couponDiscount)
-    const expressFeePaise = isExpressPickup ? (expressType ? Number(expressType.fee_paise) : Number(config.express_pickup_fee_paise || 0)) : 0
+    // Washing speed and 60-minute pickup are separate services, each with its own fee. Older
+    // apps sell the speed as part of express pickup, so there it replaces the pickup fee.
+    const pickupFeePaise = isExpressPickup && (separateExpress || !expressType) ? Number(config.express_pickup_fee_paise || 0) : 0
+    const expressFeePaise = (expressType ? Number(expressType.fee_paise) : 0) + pickupFeePaise
     const totalPayablePaise =
       subtotalPaise + deliveryFeePaise + platformFeePaise + taxPaise + expressFeePaise - discountPaise
 
@@ -1557,6 +1571,7 @@ export class OrdersService {
       tax_paise: taxPaise,
       express_fee_paise: expressFeePaise,
       ...(expressType ? { express_type: expressType } : {}),
+      ...(separateExpress && pickupFeePaise > 0 ? { express_pickup_fee_paise: pickupFeePaise } : {}),
       discount_paise: discountPaise,
       total_payable_paise: totalPayablePaise,
       pricing_source: source,
@@ -1599,7 +1614,8 @@ export class OrdersService {
     const slotId = body.slotId || body.slot_id
     const couponCode = body.couponCode || body.coupon_code
     const expressTypeId = body.expressTypeId || body.express_type_id || null
-    const isExpressPickup = !!(body.isExpressPickup || body.is_express_pickup || expressTypeId)
+    const separateExpress = body.separate_express === true
+    const isExpressPickup = !!(body.isExpressPickup || body.is_express_pickup || (expressTypeId && !separateExpress))
 
     if (!isExpressPickup && !slotId) {
       return { success: false, message: 'slot_id is required unless this is an express pickup', code: 'SLOT_REQUIRED' }
@@ -1660,7 +1676,8 @@ export class OrdersService {
         return { success: false, message: 'This express option is not available for this vendor', code: 'EXPRESS_PICKUP_UNAVAILABLE' }
       }
       expressType = { id: found.id, name: found.name, fee_paise: found.feePaise }
-    } else if (isExpressPickup && !vendor.express_pickup_available) {
+    }
+    if (isExpressPickup && (separateExpress || !expressType) && !vendor.express_pickup_available) {
       return { success: false, message: 'Express pickup is not available for this vendor', code: 'EXPRESS_PICKUP_UNAVAILABLE' }
     }
 
@@ -1812,9 +1829,10 @@ export class OrdersService {
         couponDiscount: appliedCouponDiscount + extraDiscount,
         isExpressPickup,
         expressType,
+        separateExpress,
       })
       const feeToWaivePaise = isExpressPickup
-        ? preReferralBreakdown.express_fee_paise
+        ? (separateExpress ? preReferralBreakdown.express_pickup_fee_paise || 0 : preReferralBreakdown.express_fee_paise)
         : preReferralBreakdown.delivery_fee_paise
       if (feeToWaivePaise > 0) {
         referralCredit = { creditType: referralCreditType }
@@ -1832,6 +1850,7 @@ export class OrdersService {
       isExpressPickup,
       assisted: isAssisted,
       expressType,
+      separateExpress,
     })
     const payableAmount = feeBreakdown.total_payable_paise
 

@@ -67,7 +67,7 @@ export class VendorsRepository {
         gst_number, pan_number, created_by, created_at, updated_at,
         vendor_approved, account_enabled, marketplace_published,
         requested_service_radius_km, approved_service_radius_km,
-        express_pickup_available, vendor_type,
+        express_pickup_available, can_add_garments, vendor_type,
         offering, pos_onboarding_status, pos_plan_name, pos_valid_to::text AS pos_valid_to,
         google_business_url, google_rating, google_review_count, google_business_name
       FROM vendors
@@ -87,7 +87,7 @@ export class VendorsRepository {
         v.gst_number, v.pan_number, v.created_by, v.created_at, v.updated_at,
         v.vendor_approved, v.account_enabled, v.marketplace_published,
         v.requested_service_radius_km, v.approved_service_radius_km,
-        v.express_pickup_available, v.vendor_type,
+        v.express_pickup_available, v.can_add_garments, v.vendor_type,
         v.offering, v.pos_onboarding_status, v.pos_plan_name, v.pos_valid_to::text AS pos_valid_to,
         v.google_business_url, v.google_rating, v.google_review_count, v.google_business_name
       FROM vendors v
@@ -118,6 +118,7 @@ export class VendorsRepository {
       delivery_radius_km: 'delivery_radius_km',
       is_active: 'is_active',
       is_open: 'is_open',
+      can_add_garments: 'can_add_garments',
       status: 'status',
       commission_rate: 'commission_rate',
       bank_account_number: 'bank_account_number',
@@ -167,7 +168,7 @@ export class VendorsRepository {
         gst_number, pan_number, created_by, created_at, updated_at,
         vendor_approved, account_enabled, marketplace_published,
         requested_service_radius_km, approved_service_radius_km,
-        express_pickup_available, vendor_type,
+        express_pickup_available, can_add_garments, vendor_type,
         offering, pos_onboarding_status, pos_plan_name, pos_valid_to::text AS pos_valid_to,
         google_business_url, google_rating, google_review_count, google_business_name`,
       params

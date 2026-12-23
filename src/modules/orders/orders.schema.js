@@ -481,7 +481,9 @@ export const prepareOrderSchema = {
       slot_id: { type: 'string', format: 'uuid' },
       coupon_code: { type: 'string', minLength: 1, maxLength: 50 },
       is_express_pickup: { type: 'boolean' },
-      express_type_id: { type: 'string', format: 'uuid' }
+      express_type_id: { type: 'string', format: 'uuid' },
+      // The app offers washing speed and express pickup separately; each has its own fee.
+      separate_express: { type: 'boolean' }
     }
   },
   response: {

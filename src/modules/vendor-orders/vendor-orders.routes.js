@@ -246,10 +246,12 @@ export default async function vendorOrdersRoutes(fastify) {
             type: 'array',
             items: {
               type: 'object',
-              required: ['garment_type_id', 'quantity'],
+              required: ['quantity'],
               properties: {
                 garment_type_id: { type: 'string', format: 'uuid' },
                 quantity: { type: 'number', exclusiveMinimum: 0 },
+                // full_bill only: the order line these clothes came from (keeps its booked price).
+                from_order_line_id: { type: 'string', format: 'uuid' },
                 // Regular when omitted. Priced server-side.
                 service_speed_id: { type: 'string', format: 'uuid' },
                 // What is inside a weighed bag.
@@ -270,6 +272,11 @@ export default async function vendorOrdersRoutes(fastify) {
             }
           },
           adjustment_reason: { type: 'string', maxLength: 500 },
+          // Express or regular for this bill; the Regular speed's id removes the express fee.
+          express_type_id: { type: 'string', format: 'uuid' },
+          // new_lines[] is the whole bill, sorted into speed groups: each express group is
+          // charged once, and order lines nobody refers to are taken off.
+          full_bill: { type: 'boolean' },
           // Not required at the schema level any more — the service layer
           // accepts either general photo_urls here OR at least one
           // problems[] entry (which carries its own required photos) as

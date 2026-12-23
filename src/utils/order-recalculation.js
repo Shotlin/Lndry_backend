@@ -49,6 +49,190 @@
 export const CONTINUOUS_UNITS = new Set(['kg', 'sqft'])
 
 /**
+ * The express/regular choice made on a bill, applied to an order's fee breakdown.
+ * `choice` null/undefined = leave the order's own choice; `is_default` = regular (no fee).
+ */
+export function applyExpressChoice(feeBreakdown, choice) {
+  if (!choice) return feeBreakdown
+  const { express_type: _dropped, keeps_booked_discount: _old, ...others } = feeBreakdown
+  const rest = choice.keeps_booked_discount ? { ...others, keeps_booked_discount: true } : others
+  // The 60-minute pickup is its own service: changing the washing speed never removes it.
+  const pickupFeePaise = Number(feeBreakdown.express_pickup_fee_paise || 0)
+  if (choice.is_default) return { ...rest, express_fee_paise: pickupFeePaise }
+  return {
+    ...rest,
+    express_type: {
+      id: choice.id, name: choice.name, fee_paise: choice.fee_paise,
+      ...(choice.groups ? { groups: choice.groups } : {}),
+    },
+    express_fee_paise: choice.fee_paise + pickupFeePaise,
+  }
+}
+
+/** The express part of a re-priced bill. The older unnamed express-pickup fee was never part of it. */
+export function billedExpressFeePaise(feeBreakdown) {
+  return feeBreakdown.express_type || feeBreakdown.express_pickup_fee_paise ? Number(feeBreakdown.express_fee_paise || 0) : 0
+}
+
+/**
+ * Tax and discount on a re-priced bill. Correcting the items drops them (the coupon was worked
+ * out on the booked items); a bill that only sorts the same clothes into speeds keeps them.
+ */
+export function billedTaxAndDiscount(feeBreakdown) {
+  return feeBreakdown.keeps_booked_discount
+    ? { taxPaise: Number(feeBreakdown.tax_paise || 0), discountPaise: Number(feeBreakdown.discount_paise || 0) }
+    : { taxPaise: 0, discountPaise: 0 }
+}
+
+/** The service-speed fee alone, without any express pickup. */
+export function serviceExpressFeePaise(feeBreakdown) {
+  return feeBreakdown.express_type
+    ? Number(feeBreakdown.express_fee_paise || 0) - Number(feeBreakdown.express_pickup_fee_paise || 0)
+    : 0
+}
+
+/** What the apps show about express on a bill: one total, and one entry per group. */
+export function expressSummary(feeBreakdown) {
+  const { discountPaise } = billedTaxAndDiscount(feeBreakdown)
+  const discount = discountPaise > 0 ? { bill_discount_paise: discountPaise } : {}
+  const type = feeBreakdown.express_type
+  if (!type) return discount
+  const feePaise = serviceExpressFeePaise(feeBreakdown)
+  return {
+    ...discount,
+    express_type_id: type.id,
+    express_type_name: type.name,
+    express_fee_paise: feePaise,
+    express_groups: type.groups || [{ id: type.id, name: type.name, fee_paise: feePaise }],
+  }
+}
+
+/**
+ * The express choice of a bill sorted into groups: each express speed used by at least one
+ * line is charged once, however many garments are in that group.
+ */
+export function expressChoiceFromLines(billLines, speeds) {
+  const used = new Set(billLines.map((l) => l.serviceSpeedId))
+  const groups = speeds
+    .filter((s) => !s.isDefault && used.has(s.id))
+    .map((s) => ({ id: s.id, name: s.name, fee_paise: Number(s.feePaise || 0) }))
+  if (groups.length === 0) return { is_default: true }
+  return {
+    id: groups[0].id,
+    name: groups.map((g) => g.name).join(' + '),
+    fee_paise: groups.reduce((sum, g) => sum + g.fee_paise, 0),
+    is_default: false,
+    groups,
+  }
+}
+
+/** A weighed line keeps 1 in its integer quantity; the real measure is measured_quantity or total / rate. */
+export function currentQuantity(line) {
+  if (CONTINUOUS_UNITS.has((line.unit || '').toLowerCase())) {
+    if (line.measured_quantity != null) return Number(line.measured_quantity)
+    if (line.total_paise != null && line.rate_paise > 0) return line.total_paise / line.rate_paise
+  }
+  return line.confirmed_quantity ?? line.estimated_quantity ?? 0
+}
+
+/**
+ * Prices a bill that lists everything on the order, sorted into speed groups. Lines carrying
+ * `fromOrderLineId` came from the order: the first one updates that order line, further ones
+ * (the same clothes split over groups) are added next to it. Order lines nobody refers to were
+ * taken off. `lineChanges` starts with one entry per bill line, in the order they were sent.
+ */
+export function computeFullBill({ orderRow, lines, billLines, expressType }) {
+  const feeBreakdown = typeof orderRow.fee_breakdown === 'string' ? JSON.parse(orderRow.fee_breakdown) : (orderRow.fee_breakdown || {})
+  const previousSubtotalPaise = feeBreakdown.subtotal_paise ?? orderRow.estimated_amount_paise ?? 0
+  const byId = new Map(lines.map((l) => [l.id, l]))
+  const parts = new Map()
+  for (const b of billLines) if (b.fromOrderLineId) parts.set(b.fromOrderLineId, (parts.get(b.fromOrderLineId) || 0) + 1)
+
+  const billed = new Map()
+  const seen = new Set()
+  let proposedSubtotalPaise = 0
+  const lineChanges = billLines.map((b) => {
+    const origin = b.fromOrderLineId ? byId.get(b.fromOrderLineId) : null
+    const first = !!origin && !seen.has(origin.id)
+    if (first) seen.add(origin.id)
+    const before = origin ? currentQuantity(origin) : 0
+    // The app shows weights rounded; an untouched weight keeps its exact price.
+    const quantity = origin && parts.get(origin.id) === 1 && Math.abs(before - b.quantity) < 0.005 ? before : b.quantity
+    if (origin) billed.set(origin.id, (billed.get(origin.id) || 0) + quantity)
+    const totalPaise = Math.round(b.ratePaise * quantity)
+    proposedSubtotalPaise += totalPaise
+    return {
+      order_line_id: first ? origin.id : null,
+      from_order_line_id: origin?.id ?? null,
+      previous_garment_type_id: first ? origin.garment_type_id : null,
+      proposed_garment_type_id: b.garmentTypeId,
+      previous_name: first ? origin.name : null,
+      proposed_name: b.name,
+      previous_unit: first ? origin.unit : null,
+      proposed_unit: b.unit,
+      previous_rate_paise: first ? origin.rate_paise ?? 0 : 0,
+      proposed_rate_paise: b.ratePaise,
+      previous_quantity: first ? before : 0,
+      proposed_quantity: quantity,
+      previous_total_paise: first ? Math.round((origin.rate_paise || 0) * before) : 0,
+      proposed_total_paise: totalPaise,
+      is_weight_adjustment: CONTINUOUS_UNITS.has((b.unit || '').toLowerCase()),
+      is_reclassified: false,
+      is_new: !first,
+      base_rate_paise: b.baseRatePaise,
+      image_url: b.imageUrl ?? null,
+      service_speed_id: b.serviceSpeedId,
+      service_speed_name: b.serviceSpeedName,
+      speed_surcharge_bps: 0,
+      is_express: b.isExpress,
+      garments: b.garments,
+      note: b.note,
+    }
+  })
+
+  let itemsChanged = billLines.some((b) => !b.fromOrderLineId)
+  for (const line of lines) {
+    const before = currentQuantity(line)
+    if (seen.has(line.id)) {
+      if (Math.abs(before - billed.get(line.id)) >= 0.005) itemsChanged = true
+      continue
+    }
+    if (before === 0) continue
+    itemsChanged = true
+    lineChanges.push({
+      order_line_id: line.id,
+      previous_garment_type_id: line.garment_type_id, proposed_garment_type_id: line.garment_type_id,
+      previous_name: line.name, proposed_name: line.name,
+      previous_unit: line.unit, proposed_unit: line.unit,
+      previous_rate_paise: line.rate_paise ?? 0, proposed_rate_paise: line.rate_paise ?? 0,
+      previous_quantity: before, proposed_quantity: 0,
+      previous_total_paise: Math.round((line.rate_paise || 0) * before), proposed_total_paise: 0,
+      is_weight_adjustment: CONTINUOUS_UNITS.has((line.unit || '').toLowerCase()),
+      is_reclassified: false, is_new: false, is_removed: true,
+      image_url: line.image_url ?? null,
+    })
+  }
+
+  const choice = itemsChanged || lines.length === 0 ? expressType : { ...expressType, keeps_booked_discount: true }
+  const billedBreakdown = applyExpressChoice(feeBreakdown, choice)
+  const { taxPaise, discountPaise } = billedTaxAndDiscount(billedBreakdown)
+  return {
+    previousSubtotalPaise,
+    proposedSubtotalPaise,
+    previousPayableAmountPaise: orderRow.payable_amount_paise ?? 0,
+    proposedPayableAmountPaise: proposedSubtotalPaise
+      + (feeBreakdown.delivery_fee_paise ?? 2900) + (feeBreakdown.platform_fee_paise ?? 500)
+      + billedExpressFeePaise(billedBreakdown) + taxPaise - discountPaise,
+    previousWeightKg: null,
+    proposedWeightKg: null,
+    newFeeBreakdown: { ...billedBreakdown, subtotal_paise: proposedSubtotalPaise, original_subtotal_paise: previousSubtotalPaise },
+    lineChanges,
+    expressChoice: choice,
+    itemsChanged,
+  }
+}
+
+/**
  * @param {object} params
  * @param {object} params.orderRow - { fee_breakdown, estimated_amount_paise, payable_amount_paise }
  * @param {Array}  params.lines - order_lines rows: { id, garment_type_id, name, unit, rate_paise, estimated_quantity, confirmed_quantity }
@@ -63,7 +247,7 @@ export const CONTINUOUS_UNITS = new Set(['kg', 'sqft'])
  *   newFeeBreakdown: object, lineChanges: Array
  * }}
  */
-export function computeRecalculatedTotals({ orderRow, lines, confirmedLines, confirmedWeightKg, reclassifications, newLines }) {
+export function computeRecalculatedTotals({ orderRow, lines, confirmedLines, confirmedWeightKg, reclassifications, newLines, expressType }) {
   const hasNewLines = Array.isArray(newLines) && newLines.length > 0
   if ((!confirmedLines || confirmedLines.length === 0) && confirmedWeightKg == null && (!reclassifications || reclassifications.size === 0) && !hasNewLines) {
     throw { statusCode: 400, message: 'Either confirmed_lines, confirmed_weight_kg, a reclassification, or a new line is required', code: 'INVALID_INPUT' }
@@ -190,13 +374,13 @@ export function computeRecalculatedTotals({ orderRow, lines, confirmedLines, con
 
   const deliveryFeePaise = feeBreakdown.delivery_fee_paise ?? 2900
   const platformFeePaise = feeBreakdown.platform_fee_paise ?? 500
-  // A chosen express type (Super Express ₹120, …) is part of the final bill. The older single
-  // express-pickup fee has never been, so it stays out.
-  const expressTypeFeePaise = feeBreakdown.express_type ? Number(feeBreakdown.express_fee_paise || 0) : 0
+  // A chosen express type (Super Express ₹120, …) is part of the final bill.
+  const billedBreakdown = applyExpressChoice(feeBreakdown, expressType)
+  const expressTypeFeePaise = billedExpressFeePaise(billedBreakdown)
   const proposedPayableAmountPaise = proposedSubtotalPaise + deliveryFeePaise + platformFeePaise + expressTypeFeePaise
 
   const newFeeBreakdown = {
-    ...feeBreakdown,
+    ...billedBreakdown,
     subtotal_paise: proposedSubtotalPaise,
     original_subtotal_paise: previousSubtotalPaise,
   }

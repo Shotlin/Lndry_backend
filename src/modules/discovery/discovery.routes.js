@@ -518,7 +518,7 @@ export default async function discoveryRoutes(fastify) {
     const grRes = await query(
       `SELECT id, name, slug, unit
        FROM garment_types
-       WHERE name ILIKE $1 AND is_active = true
+       WHERE name ILIKE $1 AND is_active = true AND created_by_vendor_id IS NULL
        ORDER BY name ASC`,
       [likeVal]
     )
@@ -573,7 +573,7 @@ export default async function discoveryRoutes(fastify) {
 
     const [cats, grs, vens] = await Promise.all([
       query(`SELECT name FROM service_categories WHERE name ILIKE $1 AND is_active = true LIMIT 5`, [likeVal]),
-      query(`SELECT name FROM garment_types WHERE name ILIKE $1 AND is_active = true LIMIT 5`, [likeVal]),
+      query(`SELECT name FROM garment_types WHERE name ILIKE $1 AND is_active = true AND created_by_vendor_id IS NULL LIMIT 5`, [likeVal]),
       query(`SELECT name FROM vendors v WHERE v.name ILIKE $1 AND v.vendor_approved = true AND v.account_enabled = true AND v.marketplace_published = true AND v.deleted_at IS NULL LIMIT 5`, [likeVal])
     ])
 
@@ -592,7 +592,7 @@ export default async function discoveryRoutes(fastify) {
       summary: 'Get sorting and filter options'
     }
   }, async (request, reply) => {
-    const typesRes = await query(`SELECT id, name FROM garment_types WHERE is_active = true ORDER BY name ASC`)
+    const typesRes = await query(`SELECT id, name FROM garment_types WHERE is_active = true AND created_by_vendor_id IS NULL ORDER BY name ASC`)
     const filters = {
       sort_options: [
         { label: 'Nearest', value: 'nearest' },

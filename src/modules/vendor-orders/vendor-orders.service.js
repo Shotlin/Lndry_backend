@@ -4,7 +4,7 @@ import { logger } from '../../config/logger.js'
 import { ORDER_STATUSES, validateTransition, recordOrderEvent } from '../../utils/state-machine.js'
 import { OrderOtpService } from '../order-otp/order-otp.service.js'
 import { orderQueue } from '../../config/bullmq.js'
-import { computeRecalculatedTotals, CONTINUOUS_UNITS } from '../../utils/order-recalculation.js'
+import { computeRecalculatedTotals, applyExpressChoice, CONTINUOUS_UNITS, computeFullBill, expressChoiceFromLines, expressSummary } from '../../utils/order-recalculation.js'
 import { NotificationsRepository } from '../notifications/notifications.repository.js'
 import { NotificationsService } from '../notifications/notifications.service.js'
 import { FeeSettingsService } from '../fee-settings/fee-settings.service.js'
@@ -55,8 +55,10 @@ function buildBillLine(rate, line, speeds) {
     }
     counts.set(name, (counts.get(name) || 0) + g.count)
   }
-  if (counts.size > 0 && !byWeight) {
-    throw { statusCode: 400, message: 'A garment list is only for items billed by weight or area', code: 'VALIDATION_ERROR' }
+  // Per-piece work (e.g. steam iron) may list what was ironed, as long as it adds up.
+  const listed = [...counts.values()].reduce((sum, n) => sum + n, 0)
+  if (counts.size > 0 && !byWeight && listed !== line.quantity) {
+    throw { statusCode: 400, message: `The garments listed for ${rate.name} must add up to the quantity`, code: 'VALIDATION_ERROR' }
   }
 
   const surchargeBps = speed?.surchargeBps ?? 0
@@ -71,6 +73,8 @@ function buildBillLine(rate, line, speeds) {
     serviceSpeedId: speed?.id ?? null,
     serviceSpeedName: speed?.name ?? null,
     speedSurchargeBps: surchargeBps,
+    isExpress: !!speed && !speed.isDefault,
+    fromOrderLineId: line.from_order_line_id || null,
     garments: [...counts].map(([name, count]) => ({ name, count })),
     note: typeof line.note === 'string' && line.note.trim() ? line.note.trim().slice(0, 200) : null,
   }
@@ -311,7 +315,7 @@ export class VendorOrdersService {
       const orderFb = typeof order.fee_breakdown === 'string' ? JSON.parse(order.fee_breakdown) : (order.fee_breakdown || {})
       order.latestReconciliation = {
         ...reconRes.rows[0],
-        ...(orderFb.express_type ? { express_type_name: orderFb.express_type.name, express_fee_paise: Number(orderFb.express_fee_paise || 0) } : {}),
+        ...expressSummary(applyExpressChoice(orderFb, reconRes.rows[0].express_type)),
         photos: photosRes.rows.map((r) => r.photo_url),
         problems: problemsRes.rows.map((p) => ({
           id: p.id,
@@ -683,6 +687,8 @@ export class VendorOrdersService {
       photo_urls: photoUrls,
       new_lines: requestedNewLines,
       problems: requestedProblems,
+      express_type_id: expressTypeId,
+      full_bill: fullBill,
     } = body
 
     // Evidence requirement is satisfied by either the general photo_urls
@@ -716,8 +722,14 @@ export class VendorOrdersService {
       if (!transition.valid) throw { statusCode: 400, message: transition.message, code: 'INVALID_TRANSITION' }
 
       const linesRes = await client.query(
-        `SELECT id, garment_type_id, name, unit, rate_paise, estimated_quantity, confirmed_quantity
-         FROM order_lines WHERE order_id = $1`,
+        `SELECT ol.id, ol.garment_type_id, ol.name, ol.unit, ol.rate_paise, ol.estimated_quantity,
+                ol.confirmed_quantity, ol.total_paise, ol.measured_quantity,
+                COALESCE(gt.images->>0, sc.image_url) AS image_url
+           FROM order_lines ol
+           LEFT JOIN garment_types gt ON gt.id = ol.garment_type_id
+           LEFT JOIN service_categories sc ON sc.id = gt.category_id
+          WHERE ol.order_id = $1
+          ORDER BY ol.created_at, ol.id`,
         [orderId]
       )
       const linesById = new Map(linesRes.rows.map((l) => [l.id, l]))
@@ -728,9 +740,13 @@ export class VendorOrdersService {
       // *choosing* the services rather than disputing anything — there is no
       // problem to evidence. (Photos / problem reports are still accepted.)
       const isAssistedSelection = order.booking_type === 'ASSISTED' && linesRes.rows.length === 0
-      if (!dryRun && !isAssistedSelection && !hasGeneralPhotos && !hasProblemReports) {
-        throw { statusCode: 400, message: 'At least one photo_urls entry or problems[] report is required', code: 'VALIDATION_ERROR' }
+      const missingEvidence = () => {
+        if (!dryRun && !isAssistedSelection && !hasGeneralPhotos && !hasProblemReports) {
+          throw { statusCode: 400, message: 'Add at least one photo of the clothes to change what the customer booked', code: 'EVIDENCE_REQUIRED' }
+        }
       }
+      // A full bill is checked once we know whether the items changed or were only grouped.
+      if (!fullBill) missingEvidence()
 
       // Reclassification (100% of an existing line moves to a different
       // service, e.g. a delicate item selected under a per-kg wash actually
@@ -743,15 +759,17 @@ export class VendorOrdersService {
       // active, approved rates in one batched query — never trust a
       // client-supplied rate_paise directly.
       const requestedReclassifications = (confirmedLines || []).filter((l) => l.new_garment_type_id)
-      const requestedNewLinesArr = (requestedNewLines || []).filter((l) => l.garment_type_id && l.quantity > 0)
+      const requestedNewLinesArr = (requestedNewLines || []).filter((l) => (l.garment_type_id || (fullBill && l.from_order_line_id)) && l.quantity > 0)
       const requestedGarmentTypeIds = [...new Set([
         ...requestedReclassifications.map((l) => l.new_garment_type_id),
-        ...requestedNewLinesArr.map((l) => l.garment_type_id),
+        ...requestedNewLinesArr.map((l) => l.garment_type_id).filter(Boolean),
       ])]
 
+      const orderFb = typeof order.fee_breakdown === 'string' ? JSON.parse(order.fee_breakdown) : (order.fee_breakdown || {})
+      let speeds = []
       const reclassifications = new Map()
       const newLines = []
-      if (requestedGarmentTypeIds.length > 0) {
+      if (requestedGarmentTypeIds.length > 0 || requestedNewLinesArr.length > 0) {
         const ratesRes = await client.query(
           `SELECT vsr.rate_paise, gt.id AS garment_type_id, gt.name, gt.unit,
                   COALESCE(gt.images->>0, sc.image_url) AS image_url
@@ -783,11 +801,23 @@ export class VendorOrdersService {
 
         // Speeds are priced here, from this laundry's own settings — the
         // app sends only which speed, never a price.
-        const speeds = requestedNewLinesArr.length > 0
-          ? await new ServiceSpeedsService().listEffective(vendor.vendorId, client)
-          : []
+        if (requestedNewLinesArr.length > 0) {
+          speeds = await new ServiceSpeedsService().listEffective(vendor.vendorId, client)
+          // The type chosen at checkout keeps its agreed price, even if it was switched off since.
+          const agreed = orderFb.express_type
+          if (fullBill && agreed?.id && !agreed.groups) {
+            const known = speeds.find((s) => s.id === agreed.id)
+            const kept = { appliesToPiece: true, appliesToWeight: true, ...known, id: agreed.id, name: agreed.name, feePaise: agreed.fee_paise, isDefault: false }
+            speeds = known ? speeds.map((s) => (s === known ? kept : s)) : [...speeds, kept]
+          }
+        }
         for (const line of requestedNewLinesArr) {
-          const rate = rateByGarmentTypeId.get(line.garment_type_id)
+          // Clothes already on the order keep the price the customer booked at.
+          const origin = fullBill && line.from_order_line_id ? linesById.get(line.from_order_line_id) : null
+          if (fullBill && line.from_order_line_id && !(origin && (!line.garment_type_id || origin.garment_type_id === line.garment_type_id))) {
+            throw { statusCode: 400, message: 'This bill does not match the order any more. Open it again.', code: 'VALIDATION_ERROR' }
+          }
+          const rate = origin ? { ...origin, rate_paise: origin.rate_paise ?? 0 } : rateByGarmentTypeId.get(line.garment_type_id)
           if (!rate) {
             throw { statusCode: 400, message: 'One or more selected services are not available for this vendor', code: 'SERVICE_NOT_AVAILABLE' }
           }
@@ -834,13 +864,34 @@ export class VendorOrdersService {
         }
       }
 
-      const computed = computeRecalculatedTotals({
+      // Express or regular for this bill. Not sent (older apps) = keep the order's choice.
+      let expressChoice = null
+      if (fullBill) {
+        if (newLines.length === 0) throw { statusCode: 400, message: 'The bill is empty', code: 'VALIDATION_ERROR' }
+        expressChoice = expressChoiceFromLines(newLines, speeds)
+      } else if (expressTypeId) {
+        const offered = await new ServiceSpeedsService().listEffective(vendor.vendorId, client)
+        const picked = offered.find((s) => s.id === expressTypeId)
+        if (orderFb.express_type?.id === expressTypeId) {
+          // The same type the customer chose keeps the price they agreed to.
+          expressChoice = { ...orderFb.express_type, is_default: false }
+        } else if (picked) {
+          expressChoice = { id: picked.id, name: picked.name, fee_paise: picked.feePaise, is_default: picked.isDefault }
+        } else {
+          throw { statusCode: 400, message: 'That express type is not turned on for your laundry', code: 'SPEED_NOT_AVAILABLE' }
+        }
+      }
+
+      const computed = fullBill ? computeFullBill({
+        orderRow: order, lines: linesRes.rows, billLines: newLines, expressType: expressChoice,
+      }) : computeRecalculatedTotals({
         orderRow: order,
         lines: linesRes.rows,
         confirmedLines,
         confirmedWeightKg,
         reclassifications,
         newLines,
+        expressType: expressChoice,
       })
 
       // Preview: the same checks and the same arithmetic as sending, with
@@ -852,8 +903,16 @@ export class VendorOrdersService {
           previous_payable_amount_paise: computed.previousPayableAmountPaise,
           proposed_subtotal_paise: computed.proposedSubtotalPaise,
           proposed_payable_amount_paise: computed.proposedPayableAmountPaise,
+          express_type_name: null,
+          express_fee_paise: 0,
+          ...expressSummary(computed.newFeeBreakdown),
+          needs_photo: !!fullBill && !isAssistedSelection && computed.itemsChanged,
           line_changes: computed.lineChanges,
         }
+      }
+      if (fullBill) {
+        if (computed.itemsChanged) missingEvidence()
+        expressChoice = computed.expressChoice
       }
 
       let reconciliationId
@@ -863,8 +922,8 @@ export class VendorOrdersService {
              order_id, stage, status, proposed_by, proposed_by_role,
              previous_subtotal_paise, proposed_subtotal_paise,
              previous_payable_amount_paise, proposed_payable_amount_paise,
-             previous_weight_kg, proposed_weight_kg, line_changes, reason
-           ) VALUES ($1, 'VENDOR_RECEIPT', 'PENDING_CUSTOMER', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             previous_weight_kg, proposed_weight_kg, line_changes, reason, express_type
+           ) VALUES ($1, 'VENDOR_RECEIPT', 'PENDING_CUSTOMER', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
            RETURNING id`,
           [
             orderId, userId, vendor.role,
@@ -872,6 +931,7 @@ export class VendorOrdersService {
             computed.previousPayableAmountPaise, computed.proposedPayableAmountPaise,
             computed.previousWeightKg, computed.proposedWeightKg,
             JSON.stringify(computed.lineChanges), adjustmentReason || null,
+            expressChoice ? JSON.stringify(expressChoice) : null,
           ]
         )
         reconciliationId = reconRes.rows[0].id
@@ -890,6 +950,16 @@ export class VendorOrdersService {
         )
       }
 
+      // In a full bill `new_line_index` counts every line sent. Readers count only the added
+      // ones, so point reports about clothes already on the order at their order line.
+      if (fullBill) {
+        for (const p of problemsInput) {
+          if (p.new_line_index == null) continue
+          const change = computed.lineChanges[p.new_line_index]
+          if (change.is_new) p.new_line_index = computed.lineChanges.slice(0, p.new_line_index).filter((c) => c.is_new).length
+          else Object.assign(p, { order_line_id: change.order_line_id, new_line_index: null })
+        }
+      }
       for (const p of problemsInput) {
         await client.query(
           `INSERT INTO order_reconciliation_problems (

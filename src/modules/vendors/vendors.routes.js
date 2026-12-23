@@ -401,6 +401,16 @@ export default async function vendorRoutes(fastify) {
     }
   }, controller.adminSetGoogleBusiness.bind(controller))
 
+  fastify.put('/admin/:id/add-garments', {
+    preHandler: adminPreHandlers,
+    schema: {
+      tags: ['Admin Vendors'],
+      summary: 'Allow or stop a vendor adding its own priced items [Admin]',
+      params: { type: 'object', required: ['id'], properties: { id: { type: 'string', format: 'uuid' } } },
+      body: { type: 'object', required: ['allowed'], properties: { allowed: { type: 'boolean' } } }
+    }
+  }, controller.adminSetCanAddGarments.bind(controller))
+
   fastify.put('/admin/:id/express-pickup', {
     preHandler: adminPreHandlers,
     schema: {
@@ -476,6 +486,22 @@ export default async function vendorRoutes(fastify) {
       }
     }
   }, controller.adminDeletePickupSlot.bind(controller))
+
+  // Default price list for onboarding a vendor (static paths, so never read as a vendor id).
+  fastify.get('/admin/default-catalogue', {
+    preHandler: adminPreHandlers,
+    schema: { tags: ['Admin Vendors'], summary: 'Default services and prices [Admin]' }
+  }, controller.adminDefaultCatalogue.bind(controller))
+
+  fastify.get('/admin/default-catalogue/template', {
+    preHandler: adminPreHandlers,
+    schema: { tags: ['Admin Vendors'], summary: 'Download the new vendor price sheet [Admin]' }
+  }, controller.adminDefaultPriceSheet.bind(controller))
+
+  fastify.post('/admin/default-catalogue/parse', {
+    preHandler: adminPreHandlers,
+    schema: { tags: ['Admin Vendors'], summary: 'Read a filled price sheet without saving [Admin]', consumes: ['multipart/form-data'] }
+  }, controller.adminParsePriceSheet.bind(controller))
 
   // ─── Admin — manage a vendor's own services & garment rates ────────────
   // Reuses the same vendorId-first core the vendor's own self-service

@@ -10,7 +10,7 @@ export class CategoriesRepository {
   async findAll() {
     const { rows } = await query(
       `SELECT c.id, c.name, c.slug, c.description, c.image_url, c.parent_id, c.sort_order, c.is_active, c.created_at,
-              (SELECT COUNT(*)::int FROM garment_types p WHERE p.category_id = c.id AND p.is_active = true) AS product_count
+              (SELECT COUNT(*)::int FROM garment_types p WHERE p.category_id = c.id AND p.is_active = true AND p.created_by_vendor_id IS NULL) AS product_count
        FROM service_categories c
        WHERE c.is_active = true
        ORDER BY c.sort_order ASC, c.name ASC`
@@ -119,7 +119,7 @@ export class CategoriesRepository {
     categoryId,
     { limit, offset, sort, inStock, groupOptions = false, allocatedShopIds = null }
   ) {
-    const conditions = ['p.is_active = true', 'p.category_id = $1']
+    const conditions = ['p.is_active = true', 'p.created_by_vendor_id IS NULL', 'p.category_id = $1']
     const params = [categoryId]
     let paramIdx = 2
 

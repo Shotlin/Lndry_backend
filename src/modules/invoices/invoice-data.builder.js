@@ -1,4 +1,5 @@
 import { query } from '../../config/database.js'
+import { billedExpressFeePaise, billedTaxAndDiscount } from '../../utils/order-recalculation.js'
 
 /**
  * Invoice data builder — the ONLY place an invoice's numbers are worked out.
@@ -20,8 +21,8 @@ export const INVOICE_SCHEMA_VERSION = 1
 const CONTINUOUS_UNITS = new Set(['kg', 'sqft'])
 
 /** "Wash & Steam Iron · Premium Express (5 Shirt, 3 Pant)" */
-function describeLine(l) {
-  const speed = l.speed_surcharge_bps > 0 && l.service_speed_name ? ` · ${l.service_speed_name}` : ''
+function describeLine(l, expressNames) {
+  const speed = l.service_speed_name && (l.speed_surcharge_bps > 0 || expressNames.has(l.service_speed_name)) ? ` · ${l.service_speed_name}` : ''
   const garments = parseJson(l.garment_breakdown, []) || []
   const inside = garments.length ? ` (${garments.map((g) => `${g.count} ${g.name}`).join(', ')})` : ''
   return `${l.name}${speed}${inside}`
@@ -225,7 +226,11 @@ async function buildFromOrder(ref) {
   // Lines: order_lines is the live truth (kept correct through weigh-in /
   // re-evaluation); the checkout-time JSON snapshot is only the fallback for
   // older orders that predate it.
-  let lines = linesRes.rows.map((l) => {
+  const fb = parseJson(o.fee_breakdown, {}) || {}
+  const expressGroups = fb.express_type ? (fb.express_type.groups || [fb.express_type]) : []
+  const expressNames = new Set(expressGroups.map((g) => g.name))
+  // Clothes taken off the order at inspection are not part of the bill.
+  let lines = linesRes.rows.filter((l) => l.confirmed_quantity !== 0).map((l) => {
     const ratePaise = l.rate_paise ?? toPaise(l.price)
     const amountPaise = l.total_paise ?? toPaise(l.total)
     const unit = String(l.unit || 'piece').toLowerCase()
@@ -235,7 +240,7 @@ async function buildFromOrder(ref) {
       CONTINUOUS_UNITS.has(unit) && ratePaise > 0
         ? (l.measured_quantity != null ? Number(l.measured_quantity) : amountPaise / ratePaise)
         : Number(l.confirmed_quantity ?? l.quantity ?? 1)
-    return { description: describeLine(l), unit, quantity, ratePaise, amountPaise }
+    return { description: describeLine(l, expressNames), unit, quantity, ratePaise, amountPaise }
   })
   if (lines.length === 0) {
     lines = parseJson(o.items, []).map((it) => {
@@ -253,7 +258,6 @@ async function buildFromOrder(ref) {
   lines = lines.map((l) => ({ ...l, quantityLabel: describeQuantity(l.quantity, l.unit) }))
   const subtotalPaise = lines.reduce((s, l) => s + l.amountPaise, 0)
 
-  const fb = parseJson(o.fee_breakdown, {}) || {}
   const canonical = fb.canonical_breakdown || {}
   const totalPaise = o.payable_amount_paise ? int(o.payable_amount_paise) : toPaise(o.total_amount)
 
@@ -264,9 +268,9 @@ async function buildFromOrder(ref) {
   const reEvaluated = fb.original_subtotal_paise != null
   const deliveryFeePaise = int(fb.delivery_fee_paise ?? toPaise(o.delivery_fee))
   const platformFeePaise = int(fb.platform_fee_paise ?? toPaise(Number(o.platform_fee || 0) + Number(o.handling_fee || 0)))
-  const expressFeePaise = reEvaluated && !fb.express_type ? 0 : int(fb.express_fee_paise)
-  const taxPaise = reEvaluated ? 0 : int(fb.tax_paise ?? toPaise(o.tax_amount))
-  const discountPaise = reEvaluated ? 0 : int(fb.discount_paise ?? toPaise(o.discount_amount))
+  const expressFeePaise = reEvaluated ? billedExpressFeePaise(fb) : int(fb.express_fee_paise)
+  const taxPaise = reEvaluated ? billedTaxAndDiscount(fb).taxPaise : int(fb.tax_paise ?? toPaise(o.tax_amount))
+  const discountPaise = reEvaluated ? billedTaxAndDiscount(fb).discountPaise : int(fb.discount_paise ?? toPaise(o.discount_amount))
 
   const computedPaise = subtotalPaise + deliveryFeePaise + platformFeePaise + expressFeePaise + taxPaise - discountPaise
   // Whatever the components don't explain (rounding, legacy data) is shown
@@ -306,8 +310,9 @@ async function buildFromOrder(ref) {
       deliveryFeePaise,
       platformFeePaise,
       expressFeePaise,
+      expressLabel: [fb.express_type?.name, fb.express_pickup_fee_paise > 0 ? 'Express pickup' : null].filter(Boolean).join(' + ') || null,
       discountPaise,
-      couponCode: reEvaluated ? null : o.coupon_code || null,
+      couponCode: reEvaluated && !fb.keeps_booked_discount ? null : o.coupon_code || null,
       taxPaise,
       taxLabel: canonical.taxLabel || 'GST',
       adjustmentPaise,

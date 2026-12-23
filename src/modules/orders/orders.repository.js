@@ -546,7 +546,7 @@ export class OrdersRepository {
               service_speed_name, speed_surcharge_bps, garment_breakdown, note,
               measured_quantity::float8 AS measured_quantity
        FROM order_lines
-       WHERE order_id = $1
+       WHERE order_id = $1 AND confirmed_quantity IS DISTINCT FROM 0 -- 0 = taken off at inspection
        ORDER BY created_at ASC`,
       [orderId]
     )

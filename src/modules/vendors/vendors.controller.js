@@ -3,6 +3,7 @@ import { sendCaughtError } from '../../utils/db-errors.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { getDefaultCatalogue, buildDefaultPriceSheet, parseDefaultPriceSheet } from './vendor-rates-sheet.js'
 
 export class VendorsController {
   constructor(service) {
@@ -644,6 +645,15 @@ export class VendorsController {
     }
   }
 
+  async adminSetCanAddGarments(request, reply) {
+    try {
+      const res = await this.service.adminSetCanAddGarments(request.params.id, request.body.allowed)
+      return reply.send(success(res, 'Permission updated'))
+    } catch (err) {
+      return sendCaughtError(reply, err, 'Failed to update the add-items permission')
+    }
+  }
+
   async adminSetExpressPickup(request, reply) {
     const { id } = request.params
     const { available } = request.body || {}
@@ -782,6 +792,37 @@ export class VendorsController {
       return reply.send(success(null, 'Garment rates bulk upsert completed'))
     } catch (err) {
       return sendCaughtError(reply, err, 'Failed to bulk upsert garment rates')
+    }
+  }
+
+  async adminDefaultCatalogue(request, reply) {
+    try {
+      return reply.send(success(await getDefaultCatalogue(), 'Default catalogue fetched'))
+    } catch (err) {
+      return sendCaughtError(reply, err, 'Failed to load the default prices')
+    }
+  }
+
+  async adminDefaultPriceSheet(request, reply) {
+    try {
+      const { buffer, contentType, filename } = await buildDefaultPriceSheet()
+      reply.header('Content-Type', contentType)
+      reply.header('Content-Disposition', `attachment; filename="${filename}"`)
+      return reply.send(Buffer.from(buffer))
+    } catch (err) {
+      return sendCaughtError(reply, err, 'Failed to build the price sheet')
+    }
+  }
+
+  async adminParsePriceSheet(request, reply) {
+    const data = await request.file()
+    if (!data) return reply.code(400).send(error('No file provided'))
+    if (!/\.xlsx$/i.test(data.filename || '')) return reply.code(400).send(error('Please upload an .xlsx file'))
+    try {
+      return reply.send(success(await parseDefaultPriceSheet(await data.toBuffer()), 'Price sheet read'))
+    } catch (err) {
+      if (err.errors) return reply.code(err.statusCode).send({ success: false, message: err.message, errors: err.errors })
+      return sendCaughtError(reply, err, 'Failed to read the price sheet')
     }
   }
 

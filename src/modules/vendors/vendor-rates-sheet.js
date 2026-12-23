@@ -42,7 +42,7 @@ export async function buildRatesTemplate(vendorId) {
 
   const { rows: services } = await query(
     `SELECT vs.id, vs.name, vs.category_id, sc.name AS category_name, vs.is_available,
-            COALESCE(vs.price, 0) AS price, COALESCE(vs.min_weight_kg, 1.0) AS min_weight_kg
+            COALESCE(NULLIF(vs.price, 0), sc.default_price, 0) AS price, COALESCE(vs.min_weight_kg, 1.0) AS min_weight_kg
      FROM vendor_services vs
      LEFT JOIN service_categories sc ON sc.id = vs.category_id
      WHERE vs.vendor_id = $1 AND vs.deleted_at IS NULL
@@ -53,14 +53,15 @@ export async function buildRatesTemplate(vendorId) {
   const { rows: rates } = services.length
     ? await query(
         `SELECT vs.id AS service_id, gt.id AS garment_id, gt.name AS garment_name, gt.unit,
-                vsr.rate_paise, vsr.is_active
+                vsr.rate_paise, vsr.is_active, gt.default_rate_paise
          FROM vendor_services vs
          JOIN garment_types gt ON gt.category_id = vs.category_id AND gt.is_active = true
+              AND (gt.created_by_vendor_id IS NULL OR gt.created_by_vendor_id = vs.vendor_id)
          LEFT JOIN vendor_service_rates vsr
                 ON vsr.vendor_service_id = vs.id AND vsr.garment_type_id = gt.id
          WHERE vs.vendor_id = $1 AND vs.deleted_at IS NULL
          UNION
-         SELECT vsr.vendor_service_id, gt.id, gt.name, gt.unit, vsr.rate_paise, vsr.is_active
+         SELECT vsr.vendor_service_id, gt.id, gt.name, gt.unit, vsr.rate_paise, vsr.is_active, gt.default_rate_paise
          FROM vendor_service_rates vsr
          JOIN vendor_services vs ON vs.id = vsr.vendor_service_id
          JOIN garment_types gt ON gt.id = vsr.garment_type_id AND gt.is_active = true
@@ -81,7 +82,7 @@ export async function buildRatesTemplate(vendorId) {
     `Services & Rates template — ${vendorName}`,
     '',
     '1. Edit ONLY the yellow cells (green headers). Grey cells are identifiers — do not change them.',
-    '2. "Rates" sheet: enter the price in rupees (e.g. 49.50) per item. Leave the rate blank to skip an item that is not offered.',
+    '2. "Rates" sheet: prices in rupees (e.g. 49.50) per item. Items not offered yet show the default price with Available = No; change to Yes to offer them.',
     '3. "Available" accepts Yes or No. Blank keeps the current setting (new rates default to Yes).',
     '4. "Services" sheet: update base price, minimum weight (kg) and Active (Yes/No) per service.',
     '5. Do not add, delete or reorder columns, and do not edit the Service ID / Item ID columns.',
@@ -144,8 +145,9 @@ export async function buildRatesTemplate(vendorId) {
         service: s.name,
         item: g.garment_name,
         unit: g.unit || 'piece',
-        rate: g.rate_paise == null ? null : g.rate_paise / 100,
-        available: g.rate_paise == null ? '' : (g.is_active ? 'Yes' : 'No'),
+        // Never priced yet: show the default price, but "No" so importing does not start offering it.
+        rate: g.rate_paise ? g.rate_paise / 100 : (g.default_rate_paise ? g.default_rate_paise / 100 : null),
+        available: g.rate_paise == null ? (g.default_rate_paise ? 'No' : '') : (g.is_active ? 'Yes' : 'No'),
       })
       shade(rSheet, r, 8, [7, 8])
       rSheet.getCell(r, 7).numFmt = '0.00'
@@ -226,7 +228,8 @@ export async function importRatesSheet(vendorId, buffer, adminUserId) {
   )
   const rateMap = new Map(existingRates.map(r => [`${r.vendor_service_id}|${r.garment_type_id}`, r]))
   const { rows: garments } = await query(
-    `SELECT id, category_id FROM garment_types WHERE is_active = true`
+    `SELECT id, category_id FROM garment_types WHERE is_active = true AND (created_by_vendor_id IS NULL OR created_by_vendor_id = $1)`,
+    [vendorId]
   )
   const garmentCat = new Map(garments.map(g => [g.id, g.category_id]))
 
@@ -284,7 +287,7 @@ export async function importRatesSheet(vendorId, buffer, adminUserId) {
       if (avail.error) err('Rates', n, `Available ${avail.error}`)
       if (rate.error || avail.error) return
       const cur = rateMap.get(key)
-      if (rate.value === undefined && !cur) { unchanged++; return } // blank new item = not offered
+      if (!cur && (rate.value === undefined || avail.value === false)) { unchanged++; return } // blank or "No" new item = not offered
       const ratePaise = rate.value === undefined ? cur.rate_paise : Math.round(rate.value * 100)
       const isActive = avail.value === undefined ? (cur ? cur.is_active : true) : avail.value
       if (cur && cur.rate_paise === ratePaise && cur.is_active === isActive) { unchanged++; return }
@@ -342,4 +345,129 @@ export async function importRatesSheet(vendorId, buffer, adminUserId) {
     rates_added: rateUpserts.filter(x => x.isNew).length,
     unchanged,
   }
+}
+
+// ── Default price list: used while onboarding a vendor, before any service exists ──
+
+export async function getDefaultCatalogue() {
+  const { rows: categories } = await query(
+    `SELECT id, name, COALESCE((default_price * 100)::int, 0) AS price_paise
+     FROM service_categories WHERE is_active = true ORDER BY sort_order, name`
+  )
+  const { rows: garments } = await query(
+    `SELECT id, category_id, name, unit, COALESCE(default_rate_paise, 0) AS rate_paise
+     FROM garment_types WHERE is_active = true AND created_by_vendor_id IS NULL ORDER BY name`
+  )
+  return categories.map((c) => ({
+    ...c,
+    garments: garments.filter((g) => g.category_id === c.id).map(({ category_id, ...g }) => g),
+  }))
+}
+
+export async function buildDefaultPriceSheet() {
+  const categories = await getDefaultCatalogue()
+  const wb = new ExcelJS.Workbook()
+  wb.creator = 'LNDRY Admin'
+
+  const help = wb.addWorksheet('Instructions')
+  help.columns = [{ width: 100 }]
+  ;[
+    'New vendor price sheet',
+    '',
+    '1. Prices are already filled with the default price. Change only the yellow cells.',
+    '2. "Services" sheet: "Add" is Yes for every service. Put No for services this vendor does not offer.',
+    '3. "Rates" sheet: change a price, or put No in "Offered" for an item the vendor does not do.',
+    '4. Do not edit the ID columns. Save as .xlsx and upload it on the Add vendor page.',
+  ].forEach((line, i) => { help.getCell(i + 1, 1).value = line })
+
+  const sSheet = wb.addWorksheet('Services')
+  sSheet.columns = [
+    { header: 'Category ID', key: 'id', width: 38 },
+    { header: 'Service', key: 'name', width: 32 },
+    { header: 'Base Price (₹)', key: 'price', width: 16 },
+    { header: 'Add (Yes/No)', key: 'add', width: 16 },
+  ]
+  styleHeader(sSheet, [3, 4])
+  categories.forEach((c, i) => {
+    sSheet.addRow({ id: c.id, name: c.name, price: c.price_paise / 100, add: 'Yes' })
+    shade(sSheet, i + 2, 4, [3, 4])
+    sSheet.getCell(i + 2, 3).numFmt = '0.00'
+  })
+
+  const rSheet = wb.addWorksheet('Rates')
+  rSheet.columns = [
+    { header: 'Category ID', key: 'category_id', width: 38 },
+    { header: 'Item ID', key: 'garment_id', width: 38 },
+    { header: 'Service', key: 'service', width: 30 },
+    { header: 'Item', key: 'item', width: 30 },
+    { header: 'Unit', key: 'unit', width: 10 },
+    { header: 'Rate (₹)', key: 'rate', width: 14 },
+    { header: 'Offered (Yes/No)', key: 'offered', width: 18 },
+  ]
+  styleHeader(rSheet, [6, 7])
+  let r = 2
+  for (const c of categories) {
+    for (const g of c.garments) {
+      rSheet.addRow({ category_id: c.id, garment_id: g.id, service: c.name, item: g.name, unit: g.unit || 'piece', rate: g.rate_paise / 100, offered: 'Yes' })
+      shade(rSheet, r, 7, [6, 7])
+      rSheet.getCell(r, 6).numFmt = '0.00'
+      r++
+    }
+  }
+
+  const buffer = await wb.xlsx.writeBuffer()
+  return { buffer, contentType: XLSX_TYPE, filename: 'new-vendor-price-sheet.xlsx' }
+}
+
+/** Reads a filled price sheet back into the onboarding form. Writes nothing. */
+export async function parseDefaultPriceSheet(buffer) {
+  const wb = new ExcelJS.Workbook()
+  try {
+    await wb.xlsx.load(buffer)
+  } catch {
+    throw { statusCode: 400, message: 'Could not read the file. Please upload the .xlsx price sheet.' }
+  }
+  const sSheet = wb.getWorksheet('Services')
+  const rSheet = wb.getWorksheet('Rates')
+  if (!sSheet || !rSheet || cellText(sSheet.getCell(1, 1).value) !== 'Category ID') {
+    throw { statusCode: 400, message: 'This is not the new vendor price sheet. Download it from the Add vendor page.' }
+  }
+  if (sSheet.rowCount > MAX_ROWS || rSheet.rowCount > MAX_ROWS) throw { statusCode: 400, message: `Too many rows (max ${MAX_ROWS}).` }
+
+  const categories = new Map((await getDefaultCatalogue()).map((c) => [c.id, c]))
+  const errors = []
+  const err = (sheet, row, message) => errors.push({ sheet, row, message })
+  const out = new Map()
+
+  sSheet.eachRow((row, n) => {
+    const id = cellText(row.getCell(1).value)
+    if (n === 1 || !id) return
+    const cat = categories.get(id)
+    if (!cat) return err('Services', n, 'Unknown Category ID — do not edit the ID column')
+    const price = parseMoneyOrNumber(row.getCell(3).value)
+    const add = parseYesNo(row.getCell(4).value)
+    if (price.error) return err('Services', n, `Base Price ${price.error}`)
+    if (add.error) return err('Services', n, `Add ${add.error}`)
+    out.set(id, { category_id: id, selected: add.value === true, price_paise: price.value === undefined ? cat.price_paise : Math.round(price.value * 100), garments: [] })
+  })
+
+  rSheet.eachRow((row, n) => {
+    const cid = cellText(row.getCell(1).value)
+    const gid = cellText(row.getCell(2).value)
+    if (n === 1 || (!cid && !gid)) return
+    const garment = categories.get(cid)?.garments.find((g) => g.id === gid)
+    if (!garment) return err('Rates', n, 'Unknown item — do not edit the ID columns')
+    const rate = parseMoneyOrNumber(row.getCell(6).value)
+    const offered = parseYesNo(row.getCell(7).value)
+    if (rate.error) return err('Rates', n, `Rate ${rate.error}`)
+    if (offered.error) return err('Rates', n, `Offered ${offered.error}`)
+    out.get(cid)?.garments.push({
+      id: gid,
+      rate_paise: rate.value === undefined ? garment.rate_paise : Math.round(rate.value * 100),
+      offered: offered.value !== false,
+    })
+  })
+
+  if (errors.length) throw { statusCode: 422, message: `${errors.length} problem${errors.length === 1 ? '' : 's'} found in the sheet.`, errors: errors.slice(0, 200) }
+  return [...out.values()]
 }

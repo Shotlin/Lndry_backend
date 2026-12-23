@@ -79,6 +79,7 @@ export class VendorsService {
     delete data.is_active
     delete data.created_by
     delete data.vendor_type // admin-only — see adminSetVendorType
+    delete data.can_add_garments // admin-only — see adminSetCanAddGarments
     for (const key of ['offering', 'pos_onboarding_status', 'pos_plan_name', 'pos_valid_to', 'pos_onboarding_data']) delete data[key] // admin-only — see adminSetOffering
 
     // Google Business fields are admin/vendor-typed data (link + the rating
@@ -1003,7 +1004,10 @@ export class VendorsService {
       [vs.id]
     )
 
-    const { rows: gts } = await query('SELECT id, default_rate_paise FROM garment_types WHERE category_id = $1 AND is_active = true', [categoryId])
+    const { rows: gts } = await query(
+      'SELECT id, default_rate_paise FROM garment_types WHERE category_id = $1 AND is_active = true AND (created_by_vendor_id IS NULL OR created_by_vendor_id = $2)',
+      [categoryId, vendorId]
+    )
     for (const gt of gts) {
       await query(
         `INSERT INTO vendor_service_rates (vendor_service_id, garment_type_id, rate_paise, is_active)
@@ -1226,7 +1230,65 @@ export class VendorsService {
   async addGarmentRate(userId, serviceId, data) {
     const vendor = await this.repo.findByUserId(userId)
     if (!vendor) throw { statusCode: 404, message: 'Vendor profile not found' }
+    if (!data?.garment_type_id && data?.garment_type_name) return this._addOwnGarment(vendor, serviceId, data)
+    if (data?.garment_type_id) {
+      const { rows } = await query('SELECT created_by_vendor_id FROM garment_types WHERE id = $1', [data.garment_type_id])
+      const owner = rows[0]?.created_by_vendor_id
+      if (owner && owner !== vendor.id) throw { statusCode: 404, message: 'Item not found', code: 'GARMENT_NOT_FOUND' }
+    }
     return this._addGarmentRateForVendor(vendor.id, serviceId, data)
+  }
+
+  /**
+   * A laundry adds its own priced item. Needs the admin's permission; the item stays private to
+   * that laundry and never becomes anyone else's default price. An item of the same name that
+   * the laundry can already see is reused instead of duplicated.
+   */
+  async _addOwnGarment(vendor, serviceId, data) {
+    if (!vendor.can_add_garments) {
+      throw { statusCode: 403, message: 'Adding new items is not enabled for your laundry. Ask LNDRY admin to turn it on.', code: 'ADD_GARMENT_NOT_ALLOWED' }
+    }
+    const name = String(data.garment_type_name).replace(/\s+/g, ' ').trim()
+    const unit = String(data.rate_unit || 'piece').toLowerCase()
+    const ratePaise = Number(data.rate_paise)
+    if (name.length < 2 || name.length > 80) throw { statusCode: 400, message: 'Item name must be 2 to 80 characters', code: 'VALIDATION_ERROR' }
+    if (!['piece', 'kg', 'sqft'].includes(unit)) throw { statusCode: 400, message: 'Unit must be piece, kg or sq ft', code: 'VALIDATION_ERROR' }
+    if (!Number.isInteger(ratePaise) || ratePaise <= 0 || ratePaise > 10000000) {
+      throw { statusCode: 400, message: 'Enter a price between ₹0.01 and ₹1,00,000', code: 'VALIDATION_ERROR' }
+    }
+
+    const vs = (await query('SELECT category_id FROM vendor_services WHERE id = $1 AND vendor_id = $2 AND deleted_at IS NULL', [serviceId, vendor.id])).rows[0]
+    if (!vs) throw { statusCode: 404, message: 'Vendor service not found' }
+
+    const existing = await query(
+      `SELECT id, unit FROM garment_types
+        WHERE category_id = $1 AND is_active = true AND LOWER(name) = LOWER($2)
+          AND (created_by_vendor_id IS NULL OR created_by_vendor_id = $3)
+        ORDER BY created_by_vendor_id NULLS FIRST LIMIT 1`,
+      [vs.category_id, name, vendor.id]
+    )
+    let gtId = existing.rows[0]?.id
+    if (gtId && existing.rows[0].unit !== unit) {
+      throw { statusCode: 409, message: `${name} already exists and is priced per ${existing.rows[0].unit}`, code: 'GARMENT_UNIT_MISMATCH' }
+    }
+    if (!gtId) {
+      const slug = `${slugify(name, { lower: true, strict: true }) || 'item'}-${Math.random().toString(36).slice(2, 8)}`
+      const { rows } = await query(
+        `INSERT INTO garment_types (name, slug, unit, category_id, is_active, created_by_vendor_id)
+         VALUES ($1, $2, $3, $4, true, $5) RETURNING id`,
+        [name, slug, unit, vs.category_id, vendor.id]
+      )
+      gtId = rows[0].id
+    }
+    await query(
+      `INSERT INTO vendor_service_rates (vendor_service_id, garment_type_id, rate_paise, is_active)
+       VALUES ($1, $2, $3, true)
+       ON CONFLICT (vendor_service_id, garment_type_id)
+       DO UPDATE SET rate_paise = $3, is_active = true, updated_at = NOW()`,
+      [serviceId, gtId, ratePaise]
+    )
+    emitAudit('vendor_garment_added', { actor_role: 'VENDOR', target_type: 'vendor', target_id: vendor.id, after: { garment_type_id: gtId, name, unit, rate_paise: ratePaise } })
+    return { garment_type_id: gtId, rate_paise: ratePaise, is_available: true }
   }
 
   async adminAddGarmentRate(id, serviceId, data) {
@@ -1314,9 +1376,10 @@ export class VendorsService {
       `INSERT INTO vendor_service_rates (vendor_service_id, garment_type_id, rate_paise, is_active)
        SELECT $1, gt_id, rate, active
        FROM UNNEST($2::uuid[], $3::int[], $4::bool[]) AS t(gt_id, rate, active)
+       WHERE NOT EXISTS (SELECT 1 FROM garment_types g WHERE g.id = t.gt_id AND g.created_by_vendor_id IS NOT NULL AND g.created_by_vendor_id <> $5)
        ON CONFLICT (vendor_service_id, garment_type_id)
        DO UPDATE SET rate_paise = EXCLUDED.rate_paise, is_active = EXCLUDED.is_active, updated_at = NOW()`,
-      [serviceId, garmentTypeIds, ratesPaise, actives]
+      [serviceId, garmentTypeIds, ratesPaise, actives, vendorId]
     )
 
     return { success: true }
@@ -1813,6 +1876,12 @@ export class VendorsService {
   // (bypasses the vendor_slots capacity system entirely — see
   // orders.service.js#prepareOrder). No vendor approval needed, same
   // superpower pattern as capacity/slots/services above.
+  async adminSetCanAddGarments(id, allowed) {
+    const vendorId = await this._requireAdminVendorId(id)
+    const vendor = await this.repo.update(vendorId, { can_add_garments: allowed })
+    return { can_add_garments: vendor.can_add_garments }
+  }
+
   async adminSetExpressPickupAvailable(id, available) {
     const vendorId = await this._requireAdminVendorId(id)
     const vendor = await this.repo.update(vendorId, { express_pickup_available: available })

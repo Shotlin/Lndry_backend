@@ -105,7 +105,8 @@ export class ProductsRepository {
     groupOptions = false,
   }) {
     const offset = (page - 1) * limit
-    const conditions = []
+    // Items a laundry added for itself are not part of the shared catalogue.
+    const conditions = ['p.created_by_vendor_id IS NULL']
     const params = []
     let paramIdx = 1
 
@@ -333,7 +334,7 @@ export class ProductsRepository {
         FROM garment_types p
         LEFT JOIN service_categories c ON c.id = p.category_id
         LEFT JOIN product_families pf ON pf.id = p.product_family_id
-        WHERE p.is_active = true
+        WHERE p.created_by_vendor_id IS NULL AND p.is_active = true
           AND p.search_vector @@ to_tsquery('simple', $1)
           ${visClause}
       ),
@@ -360,7 +361,7 @@ export class ProductsRepository {
         FROM garment_types p
         LEFT JOIN service_categories c ON c.id = p.category_id
         LEFT JOIN product_families pf ON pf.id = p.product_family_id
-        WHERE p.is_active = true
+        WHERE p.created_by_vendor_id IS NULL AND p.is_active = true
           AND p.id NOT IN (SELECT id FROM fts)
           AND (
             p.name ILIKE $2
@@ -402,13 +403,13 @@ export class ProductsRepository {
       FROM (
         SELECT p.id
         FROM garment_types p
-        WHERE p.is_active = true
+        WHERE p.created_by_vendor_id IS NULL AND p.is_active = true
           AND p.search_vector @@ to_tsquery('simple', $1)
           ${visClause}
         UNION
         SELECT p.id
         FROM garment_types p
-        WHERE p.is_active = true
+        WHERE p.created_by_vendor_id IS NULL AND p.is_active = true
           AND (
             p.name ILIKE $2
             OR p.sku ILIKE $2
@@ -473,7 +474,7 @@ export class ProductsRepository {
                 similarity(p.name, $1) AS sim
          FROM garment_types p
          LEFT JOIN service_categories c ON c.id = p.category_id
-         WHERE p.is_active = true
+         WHERE p.created_by_vendor_id IS NULL AND p.is_active = true
            AND similarity(p.name, $1) > 0.08
            ${visibility.sql}
          ORDER BY sim DESC, p.total_sold DESC
@@ -520,7 +521,7 @@ export class ProductsRepository {
        FROM garment_types p
        LEFT JOIN service_categories c ON c.id = p.category_id
        LEFT JOIN product_families pf ON pf.id = p.product_family_id
-       WHERE p.is_active = true AND p.is_featured = true
+       WHERE p.created_by_vendor_id IS NULL AND p.is_active = true AND p.is_featured = true
          ${visibility.sql}
        ORDER BY p.total_sold DESC
        LIMIT $${limitIdx}`,
@@ -715,7 +716,7 @@ export class ProductsRepository {
               pf.name AS family_name
        FROM garment_types p
        LEFT JOIN product_families pf ON pf.id = p.product_family_id
-       WHERE p.is_active = true
+       WHERE p.created_by_vendor_id IS NULL AND p.is_active = true
          AND p.category_id = $1
          AND p.id != $2
          ${visibility.sql}
@@ -749,7 +750,7 @@ export class ProductsRepository {
        FROM garment_types p
        LEFT JOIN service_categories c ON c.id = p.category_id
        LEFT JOIN product_families pf ON pf.id = p.product_family_id
-       WHERE p.is_active = true
+       WHERE p.created_by_vendor_id IS NULL AND p.is_active = true
          AND p.category_id != $1
          AND p.id != $2
          ${visibility.sql}
@@ -1109,7 +1110,7 @@ export class ProductsRepository {
       `SELECT p.id, p.name, NULL::text AS thumbnail_url, NULL::numeric AS price, NULL::numeric AS sale_price, p.unit, p.stock_quantity,
               0 AS discount
        FROM garment_types p
-       WHERE p.is_active = true
+       WHERE p.created_by_vendor_id IS NULL AND p.is_active = true
          ${visibility.sql}
        LIMIT $${limitIdx}`,
       params
@@ -1138,7 +1139,7 @@ export class ProductsRepository {
       `SELECT p.id, p.name, NULL::text AS thumbnail_url, NULL::numeric AS price, NULL::numeric AS sale_price, p.unit
        FROM garment_types p
        JOIN service_categories c ON p.category_id = c.id
-       WHERE p.is_active = true
+       WHERE p.created_by_vendor_id IS NULL AND p.is_active = true
          ${visibility.sql}
        LIMIT $${limitIdx}`,
       params

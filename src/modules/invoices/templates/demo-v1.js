@@ -205,7 +205,7 @@ function drawInvoice(doc, data) {
   // app order has the fixed fee rows.
   if (totals.chargeLines?.length) totals.chargeLines.forEach((line) => totalRows.push([line.label, line.amountPaise, false]))
   else if (totals.platformFeePaise) totalRows.push(['Platform / service fee', totals.platformFeePaise, false])
-  if (totals.expressFeePaise) totalRows.push(['Express pickup fee', totals.expressFeePaise, false])
+  if (totals.expressFeePaise) totalRows.push([totals.expressLabel || 'Express pickup fee', totals.expressFeePaise, false])
   if (totals.discountLines?.length) totals.discountLines.forEach((line) => totalRows.push([line.label, -line.amountPaise, false]))
   else if (totals.discountPaise) {
     totalRows.push([`Discount${totals.couponCode ? ` (${totals.couponCode})` : ''}`, -totals.discountPaise, false])
