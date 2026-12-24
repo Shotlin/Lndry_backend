@@ -1,4 +1,4 @@
-import { applyExpressChoice, expressSummary } from '../../utils/order-recalculation.js'
+import { applyExpressChoice, expressSummary, expressTerms } from '../../utils/order-recalculation.js'
 import { ServiceSpeedsService } from '../service-speeds/service-speeds.service.js'
 import { randomBytes } from 'node:crypto'
 import { effectiveRadiusKm } from '../discovery/vendor-visibility.js'
@@ -1675,7 +1675,9 @@ export class OrdersService {
       if (!found) {
         return { success: false, message: 'This express option is not available for this vendor', code: 'EXPRESS_PICKUP_UNAVAILABLE' }
       }
-      expressType = { id: found.id, name: found.name, fee_paise: found.feePaise }
+      // A percentage is taken on the items; an Expert Check booking has none yet, so it is
+      // priced when the laundry makes the bill.
+      expressType = expressTerms(found, Number(quote.estimate_paise || 0))
     }
     if (isExpressPickup && (separateExpress || !expressType) && !vendor.express_pickup_available) {
       return { success: false, message: 'Express pickup is not available for this vendor', code: 'EXPRESS_PICKUP_UNAVAILABLE' }

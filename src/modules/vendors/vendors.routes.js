@@ -487,6 +487,20 @@ export default async function vendorRoutes(fastify) {
     }
   }, controller.adminDeletePickupSlot.bind(controller))
 
+  // Items laundries added themselves.
+  fastify.get('/admin/vendor-items', {
+    preHandler: adminPreHandlers,
+    schema: { tags: ['Admin Vendors'], summary: 'Items added by vendors [Admin]' }
+  }, controller.adminListVendorItems.bind(controller))
+
+  fastify.patch('/admin/vendor-items/:itemId', {
+    preHandler: adminPreHandlers,
+    schema: {
+      tags: ['Admin Vendors'], summary: 'Rename or switch off a vendor-added item [Admin]',
+      params: { type: 'object', required: ['itemId'], properties: { itemId: { type: 'string', format: 'uuid' } } }
+    }
+  }, controller.adminUpdateVendorItem.bind(controller))
+
   // Default price list for onboarding a vendor (static paths, so never read as a vendor id).
   fastify.get('/admin/default-catalogue', {
     preHandler: adminPreHandlers,

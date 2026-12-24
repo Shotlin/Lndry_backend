@@ -18,7 +18,7 @@ import { billedExpressFeePaise, billedTaxAndDiscount } from '../../utils/order-r
 export const INVOICE_SCHEMA_VERSION = 1
 
 /** Units priced by a continuous measurement (see utils/order-recalculation.js). */
-const CONTINUOUS_UNITS = new Set(['kg', 'sqft'])
+const CONTINUOUS_UNITS = new Set(['kg', 'sqft', 'meter'])
 
 /** "Wash & Steam Iron · Premium Express (5 Shirt, 3 Pant)" */
 function describeLine(l, expressNames) {
@@ -131,6 +131,7 @@ function describeQuantity(quantity, unit) {
   const qty = Number.isInteger(quantity) ? String(quantity) : String(Math.round(quantity * 100) / 100)
   if (u === 'piece' || u === 'pc' || u === 'item') return `${qty} ${quantity === 1 ? 'pc' : 'pcs'}`
   if (u === 'sqft') return `${qty} sq ft`
+  if (u === 'meter') return `${qty} m`
   return `${qty} ${u}`
 }
 

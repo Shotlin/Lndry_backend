@@ -4,7 +4,7 @@ import { logger } from '../../config/logger.js'
 import { ORDER_STATUSES, validateTransition, recordOrderEvent } from '../../utils/state-machine.js'
 import { OrderOtpService } from '../order-otp/order-otp.service.js'
 import { orderQueue } from '../../config/bullmq.js'
-import { computeRecalculatedTotals, applyExpressChoice, CONTINUOUS_UNITS, computeFullBill, expressChoiceFromLines, expressSummary } from '../../utils/order-recalculation.js'
+import { computeRecalculatedTotals, applyExpressChoice, CONTINUOUS_UNITS, computeFullBill, expressSummary, expressTerms } from '../../utils/order-recalculation.js'
 import { NotificationsRepository } from '../notifications/notifications.repository.js'
 import { NotificationsService } from '../notifications/notifications.service.js'
 import { FeeSettingsService } from '../fee-settings/fee-settings.service.js'
@@ -807,7 +807,10 @@ export class VendorOrdersService {
           const agreed = orderFb.express_type
           if (fullBill && agreed?.id && !agreed.groups) {
             const known = speeds.find((s) => s.id === agreed.id)
-            const kept = { appliesToPiece: true, appliesToWeight: true, ...known, id: agreed.id, name: agreed.name, feePaise: agreed.fee_paise, isDefault: false }
+            const kept = {
+              appliesToPiece: true, appliesToWeight: true, ...known, id: agreed.id, name: agreed.name, isDefault: false,
+              feeType: agreed.fee_type || 'FLAT', feePaise: agreed.fee_paise, percentBps: agreed.percent_bps || 0,
+            }
             speeds = known ? speeds.map((s) => (s === known ? kept : s)) : [...speeds, kept]
           }
         }
@@ -868,7 +871,6 @@ export class VendorOrdersService {
       let expressChoice = null
       if (fullBill) {
         if (newLines.length === 0) throw { statusCode: 400, message: 'The bill is empty', code: 'VALIDATION_ERROR' }
-        expressChoice = expressChoiceFromLines(newLines, speeds)
       } else if (expressTypeId) {
         const offered = await new ServiceSpeedsService().listEffective(vendor.vendorId, client)
         const picked = offered.find((s) => s.id === expressTypeId)
@@ -876,14 +878,14 @@ export class VendorOrdersService {
           // The same type the customer chose keeps the price they agreed to.
           expressChoice = { ...orderFb.express_type, is_default: false }
         } else if (picked) {
-          expressChoice = { id: picked.id, name: picked.name, fee_paise: picked.feePaise, is_default: picked.isDefault }
+          expressChoice = { ...expressTerms(picked, 0), is_default: picked.isDefault }
         } else {
           throw { statusCode: 400, message: 'That express type is not turned on for your laundry', code: 'SPEED_NOT_AVAILABLE' }
         }
       }
 
       const computed = fullBill ? computeFullBill({
-        orderRow: order, lines: linesRes.rows, billLines: newLines, expressType: expressChoice,
+        orderRow: order, lines: linesRes.rows, billLines: newLines, speeds,
       }) : computeRecalculatedTotals({
         orderRow: order,
         lines: linesRes.rows,
@@ -912,6 +914,8 @@ export class VendorOrdersService {
       }
       if (fullBill) {
         if (computed.itemsChanged) missingEvidence()
+        expressChoice = computed.expressChoice
+      } else if (computed.expressChoice) {
         expressChoice = computed.expressChoice
       }
 

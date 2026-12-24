@@ -105,8 +105,8 @@ export class ProductsRepository {
     groupOptions = false,
   }) {
     const offset = (page - 1) * limit
-    // Items a laundry added for itself are not part of the shared catalogue.
-    const conditions = ['p.created_by_vendor_id IS NULL']
+    // Includes items laundries added, so other laundries and admins see them in the list.
+    const conditions = []
     const params = []
     let paramIdx = 1
 

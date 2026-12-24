@@ -795,6 +795,22 @@ export class VendorsController {
     }
   }
 
+  async adminListVendorItems(request, reply) {
+    try {
+      return reply.send(success(await this.service.adminListVendorItems(), 'Vendor items fetched'))
+    } catch (err) {
+      return sendCaughtError(reply, err, 'Failed to load vendor items')
+    }
+  }
+
+  async adminUpdateVendorItem(request, reply) {
+    try {
+      return reply.send(success(await this.service.adminUpdateVendorItem(request.params.itemId, request.body || {}, request.user.id), 'Item saved'))
+    } catch (err) {
+      return sendCaughtError(reply, err, 'Failed to save the item')
+    }
+  }
+
   async adminDefaultCatalogue(request, reply) {
     try {
       return reply.send(success(await getDefaultCatalogue(), 'Default catalogue fetched'))

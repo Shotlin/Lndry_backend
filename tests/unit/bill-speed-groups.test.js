@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 vi.mock('../../src/config/database.js', () => ({ query: vi.fn(), getClient: vi.fn() }))
 
-import { applyExpressChoice, billedExpressFeePaise, computeFullBill, expressChoiceFromLines, expressSummary } from '../../src/utils/order-recalculation.js'
+import { applyExpressChoice, billedExpressFeePaise, computeFullBill, computeRecalculatedTotals, expressSummary, expressTerms } from '../../src/utils/order-recalculation.js'
 
 const SPEEDS = [
   { id: 'r', name: 'Regular', feePaise: 0, isDefault: true },
@@ -16,7 +16,7 @@ const line = (speed, quantity, extra = {}) => ({
 const booked = { id: 'l1', garment_type_id: 'shirt', name: 'Shirt', unit: 'piece', rate_paise: 5000, confirmed_quantity: null, estimated_quantity: 6, total_paise: 30000 }
 const fees = { subtotal_paise: 30000, delivery_fee_paise: 2900, platform_fee_paise: 500, discount_paise: 1000, tax_paise: 0 }
 const run = (billLines, lines = [], fb = fees) => computeFullBill({
-  orderRow: { fee_breakdown: fb, payable_amount_paise: 32400 }, lines, billLines, expressType: expressChoiceFromLines(billLines, SPEEDS),
+  orderRow: { fee_breakdown: fb, payable_amount_paise: 32400 }, lines, billLines, speeds: SPEEDS,
 })
 
 describe('speed groups on one bill', () => {
@@ -59,5 +59,31 @@ describe('speed groups on one bill', () => {
     const split = run([kg('s', 2.333), kg('r', 1)], [bag])
     expect(split.itemsChanged).toBe(false)
     expect(split.proposedSubtotalPaise).toBe(20997 + 9000)
+  })
+})
+
+describe('percentage express', () => {
+  const PCT = [SPEEDS[0], { id: 'p', name: 'Premium Express', feeType: 'PERCENT', percentBps: 6000 }, { id: 's', name: 'Super Express', feeType: 'PERCENT', percentBps: 10000 }]
+  const priced = (billLines, speeds = PCT, fb = { delivery_fee_paise: 2900, platform_fee_paise: 500 }) =>
+    computeFullBill({ orderRow: { fee_breakdown: fb }, lines: [], billLines, speeds })
+
+  it('is taken on the express clothes only', () => {
+    const out = priced([line('r', 8), line('s', 12)])
+    expect(out.proposedPayableAmountPaise).toBe(40000 + 60000 + 60000 + 3400)
+    expect(expressSummary(out.newFeeBreakdown).express_groups).toEqual([{ id: 's', name: 'Super Express', fee_paise: 60000, fee_type: 'PERCENT', percent_bps: 10000 }])
+  })
+
+  it('a flat group and a percent group share one bill', () => {
+    const out = priced([line('p', 2), line('s', 2)], [SPEEDS[0], SPEEDS[1], PCT[2]])
+    expect(out.proposedPayableAmountPaise).toBe(20000 + 5900 + 10000 + 3400)
+  })
+
+  it('follows the new subtotal when the items are re-weighed, and accept charges the same', () => {
+    const express_type = expressTerms(PCT[1], 0) // Expert Check: nothing to take a percentage of yet
+    expect(express_type).toMatchObject({ fee_paise: 0, percent_bps: 6000 })
+    const fb = { delivery_fee_paise: 2900, platform_fee_paise: 500, express_type, express_fee_paise: 0 }
+    const out = computeRecalculatedTotals({ orderRow: { fee_breakdown: fb }, lines: [], newLines: [{ garmentTypeId: 'g', name: 'S', unit: 'piece', ratePaise: 10000, quantity: 1 }] })
+    expect(out.proposedPayableAmountPaise).toBe(10000 + 6000 + 3400)
+    expect(applyExpressChoice(fb, out.expressChoice)).toMatchObject({ express_fee_paise: 6000, express_type: { percent_bps: 6000 } })
   })
 })

@@ -965,8 +965,9 @@ export class VendorsService {
     const serviceName = customName || cat.name
     const serviceDesc = customDesc || cat.description
     const serviceStatus = customName ? 'PUBLISHED' : 'DRAFT'
-    const approvalStatus = reviewCtx ? 'APPROVED' : 'PENDING'
-    const approvedAt = reviewCtx ? new Date() : null
+    // A laundry's services go live at once; admins review afterwards, not before.
+    const approvalStatus = 'APPROVED'
+    const approvedAt = new Date()
     const approvedBy = reviewCtx ? reviewCtx.adminUserId : null
 
     // Every vendor-initiated (re)submission through this endpoint requires
@@ -1121,7 +1122,7 @@ export class VendorsService {
         updates.push(`approval_status = 'APPROVED'`, `approved_at = NOW()`, `approved_by = $${idx++}`, `rejection_reason = NULL`)
         params.push(reviewCtx.adminUserId)
       } else {
-        updates.push(`approval_status = 'PENDING'`, `approved_at = NULL`, `approved_by = NULL`, `rejection_reason = NULL`)
+        updates.push(`approval_status = 'APPROVED'`, `approved_at = NOW()`, `rejection_reason = NULL`)
       }
       updates.push(`updated_at = NOW()`)
       params.push(serviceId, vendorId)
@@ -1211,7 +1212,7 @@ export class VendorsService {
     let ratePaise = parseInt(data.rate_paise, 10) || 0
     if (ratePaise > 0) {
       // The first price ever entered for a garment becomes its default.
-      await query('UPDATE garment_types SET default_rate_paise = $2 WHERE id = $1 AND default_rate_paise IS NULL', [gtId, ratePaise])
+      await query('UPDATE garment_types SET default_rate_paise = $2 WHERE id = $1 AND default_rate_paise IS NULL AND created_by_vendor_id IS NULL', [gtId, ratePaise])
     } else {
       const { rows } = await query('SELECT default_rate_paise FROM garment_types WHERE id = $1', [gtId])
       ratePaise = rows[0]?.default_rate_paise || 0
@@ -1231,11 +1232,6 @@ export class VendorsService {
     const vendor = await this.repo.findByUserId(userId)
     if (!vendor) throw { statusCode: 404, message: 'Vendor profile not found' }
     if (!data?.garment_type_id && data?.garment_type_name) return this._addOwnGarment(vendor, serviceId, data)
-    if (data?.garment_type_id) {
-      const { rows } = await query('SELECT created_by_vendor_id FROM garment_types WHERE id = $1', [data.garment_type_id])
-      const owner = rows[0]?.created_by_vendor_id
-      if (owner && owner !== vendor.id) throw { statusCode: 404, message: 'Item not found', code: 'GARMENT_NOT_FOUND' }
-    }
     return this._addGarmentRateForVendor(vendor.id, serviceId, data)
   }
 
@@ -1252,7 +1248,12 @@ export class VendorsService {
     const unit = String(data.rate_unit || 'piece').toLowerCase()
     const ratePaise = Number(data.rate_paise)
     if (name.length < 2 || name.length > 80) throw { statusCode: 400, message: 'Item name must be 2 to 80 characters', code: 'VALIDATION_ERROR' }
-    if (!['piece', 'kg', 'sqft'].includes(unit)) throw { statusCode: 400, message: 'Unit must be piece, kg or sq ft', code: 'VALIDATION_ERROR' }
+    if (!['piece', 'kg', 'sqft', 'meter'].includes(unit)) throw { statusCode: 400, message: 'Unit must be piece, kg, sq ft or metre', code: 'VALIDATION_ERROR' }
+    const imageUrl = data.image_url ? String(data.image_url) : null
+    // Only pictures uploaded through our own server.
+    if (imageUrl && (imageUrl.length > 500 || !imageUrl.startsWith(`${env.MEDIA_PUBLIC_URL.replace(/\/$/, '')}/`) && !imageUrl.startsWith('https://res.cloudinary.com/'))) {
+      throw { statusCode: 400, message: 'Upload the photo again', code: 'VALIDATION_ERROR' }
+    }
     if (!Number.isInteger(ratePaise) || ratePaise <= 0 || ratePaise > 10000000) {
       throw { statusCode: 400, message: 'Enter a price between ₹0.01 and ₹1,00,000', code: 'VALIDATION_ERROR' }
     }
@@ -1260,23 +1261,20 @@ export class VendorsService {
     const vs = (await query('SELECT category_id FROM vendor_services WHERE id = $1 AND vendor_id = $2 AND deleted_at IS NULL', [serviceId, vendor.id])).rows[0]
     if (!vs) throw { statusCode: 404, message: 'Vendor service not found' }
 
+    // The same item (name and unit) already in the list, whoever added it, is reused.
     const existing = await query(
-      `SELECT id, unit FROM garment_types
-        WHERE category_id = $1 AND is_active = true AND LOWER(name) = LOWER($2)
-          AND (created_by_vendor_id IS NULL OR created_by_vendor_id = $3)
+      `SELECT id FROM garment_types
+        WHERE category_id = $1 AND is_active = true AND LOWER(name) = LOWER($2) AND LOWER(unit) = $3
         ORDER BY created_by_vendor_id NULLS FIRST LIMIT 1`,
-      [vs.category_id, name, vendor.id]
+      [vs.category_id, name, unit]
     )
     let gtId = existing.rows[0]?.id
-    if (gtId && existing.rows[0].unit !== unit) {
-      throw { statusCode: 409, message: `${name} already exists and is priced per ${existing.rows[0].unit}`, code: 'GARMENT_UNIT_MISMATCH' }
-    }
     if (!gtId) {
       const slug = `${slugify(name, { lower: true, strict: true }) || 'item'}-${Math.random().toString(36).slice(2, 8)}`
       const { rows } = await query(
-        `INSERT INTO garment_types (name, slug, unit, category_id, is_active, created_by_vendor_id)
-         VALUES ($1, $2, $3, $4, true, $5) RETURNING id`,
-        [name, slug, unit, vs.category_id, vendor.id]
+        `INSERT INTO garment_types (name, slug, unit, category_id, is_active, created_by_vendor_id, images)
+         VALUES ($1, $2, $3, $4, true, $5, $6::jsonb) RETURNING id`,
+        [name, slug, unit, vs.category_id, vendor.id, JSON.stringify(imageUrl ? [imageUrl] : [])]
       )
       gtId = rows[0].id
     }
@@ -1376,10 +1374,9 @@ export class VendorsService {
       `INSERT INTO vendor_service_rates (vendor_service_id, garment_type_id, rate_paise, is_active)
        SELECT $1, gt_id, rate, active
        FROM UNNEST($2::uuid[], $3::int[], $4::bool[]) AS t(gt_id, rate, active)
-       WHERE NOT EXISTS (SELECT 1 FROM garment_types g WHERE g.id = t.gt_id AND g.created_by_vendor_id IS NOT NULL AND g.created_by_vendor_id <> $5)
        ON CONFLICT (vendor_service_id, garment_type_id)
        DO UPDATE SET rate_paise = EXCLUDED.rate_paise, is_active = EXCLUDED.is_active, updated_at = NOW()`,
-      [serviceId, garmentTypeIds, ratesPaise, actives, vendorId]
+      [serviceId, garmentTypeIds, ratesPaise, actives]
     )
 
     return { success: true }
@@ -1876,6 +1873,37 @@ export class VendorsService {
   // (bypasses the vendor_slots capacity system entirely — see
   // orders.service.js#prepareOrder). No vendor approval needed, same
   // superpower pattern as capacity/slots/services above.
+  /** Items laundries added themselves, newest first, so admins can check them afterwards. */
+  async adminListVendorItems() {
+    const { rows } = await query(
+      `SELECT gt.id, gt.name, gt.unit, gt.is_active, gt.created_at, gt.images->>0 AS image_url,
+              sc.name AS category_name, v.id AS vendor_id, v.name AS vendor_name,
+              (SELECT r.rate_paise FROM vendor_service_rates r JOIN vendor_services s ON s.id = r.vendor_service_id
+                WHERE r.garment_type_id = gt.id AND s.vendor_id = gt.created_by_vendor_id LIMIT 1) AS rate_paise
+         FROM garment_types gt
+         JOIN vendors v ON v.id = gt.created_by_vendor_id
+         LEFT JOIN service_categories sc ON sc.id = gt.category_id
+        ORDER BY gt.created_at DESC
+        LIMIT 500`
+    )
+    return rows
+  }
+
+  /** Rename an item a laundry added, or take it out of use everywhere. */
+  async adminUpdateVendorItem(itemId, { name, is_active: isActive } = {}, adminUserId) {
+    const clean = typeof name === 'string' ? name.replace(/\s+/g, ' ').trim() : undefined
+    if (clean !== undefined && (clean.length < 2 || clean.length > 80)) throw { statusCode: 400, message: 'Item name must be 2 to 80 characters' }
+    if (clean === undefined && typeof isActive !== 'boolean') throw { statusCode: 400, message: 'Nothing to change' }
+    const { rows } = await query(
+      `UPDATE garment_types SET name = COALESCE($2, name), is_active = COALESCE($3, is_active), updated_at = NOW()
+        WHERE id = $1 AND created_by_vendor_id IS NOT NULL RETURNING id, name, is_active`,
+      [itemId, clean ?? null, typeof isActive === 'boolean' ? isActive : null]
+    )
+    if (!rows[0]) throw { statusCode: 404, message: 'Item not found' }
+    emitAudit('vendor_item_updated', { actor_user_id: adminUserId ?? null, actor_role: 'ADMIN', target_type: 'garment_type', target_id: itemId, after: rows[0] })
+    return rows[0]
+  }
+
   async adminSetCanAddGarments(id, allowed) {
     const vendorId = await this._requireAdminVendorId(id)
     const vendor = await this.repo.update(vendorId, { can_add_garments: allowed })

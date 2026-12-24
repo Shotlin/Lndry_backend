@@ -46,7 +46,24 @@
 // Units priced by a continuous measurement rather than a discrete count —
 // corrected via an exact decimal (kg or sq ft), never a rounded whole
 // number. Anything else (e.g. 'piece'/'item') is a discrete count.
-export const CONTINUOUS_UNITS = new Set(['kg', 'sqft'])
+export const CONTINUOUS_UNITS = new Set(['kg', 'sqft', 'meter'])
+
+/** What one express group costs: its flat fee, or a share of the price of the items in it. */
+export function speedFeePaise(speed, itemsPaise) {
+  return speed.feeType === 'PERCENT'
+    ? Math.round((itemsPaise * Number(speed.percentBps || 0)) / 10000)
+    : Number(speed.feePaise || 0)
+}
+
+/** The stored form of a chosen speed. Percent terms are kept so the fee follows the bill. */
+export function expressTerms(speed, itemsPaise) {
+  return {
+    id: speed.id,
+    name: speed.name,
+    fee_paise: speedFeePaise(speed, itemsPaise),
+    ...(speed.feeType === 'PERCENT' ? { fee_type: 'PERCENT', percent_bps: Number(speed.percentBps || 0) } : {}),
+  }
+}
 
 /**
  * The express/regular choice made on a bill, applied to an order's fee breakdown.
@@ -63,6 +80,7 @@ export function applyExpressChoice(feeBreakdown, choice) {
     ...rest,
     express_type: {
       id: choice.id, name: choice.name, fee_paise: choice.fee_paise,
+      ...(choice.percent_bps != null && !choice.groups ? { fee_type: 'PERCENT', percent_bps: choice.percent_bps } : {}),
       ...(choice.groups ? { groups: choice.groups } : {}),
     },
     express_fee_paise: choice.fee_paise + pickupFeePaise,
@@ -98,24 +116,26 @@ export function expressSummary(feeBreakdown) {
   const type = feeBreakdown.express_type
   if (!type) return discount
   const feePaise = serviceExpressFeePaise(feeBreakdown)
+  const percent = type.percent_bps != null && !type.groups ? { fee_type: 'PERCENT', percent_bps: type.percent_bps } : {}
   return {
+    ...percent,
     ...discount,
     express_type_id: type.id,
     express_type_name: type.name,
     express_fee_paise: feePaise,
-    express_groups: type.groups || [{ id: type.id, name: type.name, fee_paise: feePaise }],
+    express_groups: type.groups || [{ id: type.id, name: type.name, fee_paise: feePaise, ...percent }],
   }
 }
 
 /**
- * The express choice of a bill sorted into groups: each express speed used by at least one
- * line is charged once, however many garments are in that group.
+ * The express choice of a bill sorted into groups. Each express speed used by at least one line
+ * is one group: a flat fee is charged once, a percentage is taken on that group's items only.
+ * `totals[i]` is the price of `billLines[i]`.
  */
-export function expressChoiceFromLines(billLines, speeds) {
-  const used = new Set(billLines.map((l) => l.serviceSpeedId))
+export function expressChoiceFromLines(billLines, speeds, totals) {
   const groups = speeds
-    .filter((s) => !s.isDefault && used.has(s.id))
-    .map((s) => ({ id: s.id, name: s.name, fee_paise: Number(s.feePaise || 0) }))
+    .filter((s) => !s.isDefault && billLines.some((l) => l.serviceSpeedId === s.id))
+    .map((s) => expressTerms(s, billLines.reduce((sum, l, i) => (l.serviceSpeedId === s.id ? sum + totals[i] : sum), 0)))
   if (groups.length === 0) return { is_default: true }
   return {
     id: groups[0].id,
@@ -141,7 +161,7 @@ export function currentQuantity(line) {
  * (the same clothes split over groups) are added next to it. Order lines nobody refers to were
  * taken off. `lineChanges` starts with one entry per bill line, in the order they were sent.
  */
-export function computeFullBill({ orderRow, lines, billLines, expressType }) {
+export function computeFullBill({ orderRow, lines, billLines, speeds }) {
   const feeBreakdown = typeof orderRow.fee_breakdown === 'string' ? JSON.parse(orderRow.fee_breakdown) : (orderRow.fee_breakdown || {})
   const previousSubtotalPaise = feeBreakdown.subtotal_paise ?? orderRow.estimated_amount_paise ?? 0
   const byId = new Map(lines.map((l) => [l.id, l]))
@@ -213,6 +233,7 @@ export function computeFullBill({ orderRow, lines, billLines, expressType }) {
     })
   }
 
+  const expressType = expressChoiceFromLines(billLines, speeds, lineChanges.slice(0, billLines.length).map((c) => c.proposed_total_paise))
   const choice = itemsChanged || lines.length === 0 ? expressType : { ...expressType, keeps_booked_discount: true }
   const billedBreakdown = applyExpressChoice(feeBreakdown, choice)
   const { taxPaise, discountPaise } = billedTaxAndDiscount(billedBreakdown)
@@ -375,7 +396,13 @@ export function computeRecalculatedTotals({ orderRow, lines, confirmedLines, con
   const deliveryFeePaise = feeBreakdown.delivery_fee_paise ?? 2900
   const platformFeePaise = feeBreakdown.platform_fee_paise ?? 500
   // A chosen express type (Super Express ₹120, …) is part of the final bill.
-  const billedBreakdown = applyExpressChoice(feeBreakdown, expressType)
+  // A percentage follows the items: price it again on the new subtotal.
+  const current = feeBreakdown.express_type
+  const base = expressType ?? (current?.percent_bps != null && !current.groups ? current : null)
+  const choice = base && !base.is_default && base.percent_bps != null && !base.groups
+    ? { ...base, fee_paise: Math.round((proposedSubtotalPaise * base.percent_bps) / 10000) }
+    : base
+  const billedBreakdown = applyExpressChoice(feeBreakdown, choice)
   const expressTypeFeePaise = billedExpressFeePaise(billedBreakdown)
   const proposedPayableAmountPaise = proposedSubtotalPaise + deliveryFeePaise + platformFeePaise + expressTypeFeePaise
 
@@ -394,6 +421,7 @@ export function computeRecalculatedTotals({ orderRow, lines, confirmedLines, con
     proposedWeightKg,
     newFeeBreakdown,
     lineChanges,
+    expressChoice: choice ?? null,
   }
 }
 
