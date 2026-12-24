@@ -27,7 +27,9 @@ const toDto = (r) => ({
   percentBps: r.fee_type === 'PERCENT' ? r.surcharge_bps : 0,
   surchargeBps: 0,
   turnaroundHours: r.turnaround_hours,
+  turnaroundMinHours: r.turnaround_min_hours,
   shoeTurnaroundHours: r.shoe_turnaround_hours,
+  shoeTurnaroundMinHours: r.shoe_turnaround_min_hours,
   appliesToPiece: r.applies_to_piece,
   appliesToWeight: r.applies_to_weight,
   isDefault: r.is_default,
@@ -42,6 +44,8 @@ const FIELDS = {
   feeType: 'fee_type',
   percentBps: 'surcharge_bps',
   shoeTurnaroundHours: 'shoe_turnaround_hours',
+  turnaroundMinHours: 'turnaround_min_hours',
+  shoeTurnaroundMinHours: 'shoe_turnaround_min_hours',
   turnaroundHours: 'turnaround_hours',
   appliesToPiece: 'applies_to_piece',
   appliesToWeight: 'applies_to_weight',
@@ -66,7 +70,7 @@ function validate(body, { partial }) {
       if (value !== 'FLAT' && value !== 'PERCENT') throw fail('Fee type must be FLAT or PERCENT')
     } else if (key === 'percentBps') {
       if (!isPercent(value)) throw fail('Percentage must be between 0% and 500%')
-    } else if (key === 'turnaroundHours' || key === 'shoeTurnaroundHours') {
+    } else if (['turnaroundHours', 'shoeTurnaroundHours', 'turnaroundMinHours', 'shoeTurnaroundMinHours'].includes(key)) {
       if (value !== null && !(Number.isInteger(value) && value > 0 && value <= 720)) throw fail('Delivery time must be 1 to 720 hours')
     } else if (key === 'sortOrder') {
       if (!Number.isInteger(value)) throw fail('Order must be a whole number')
