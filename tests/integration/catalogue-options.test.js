@@ -85,11 +85,24 @@ describe.skipIf(!dbUp)('garment, category, service and unit (real database)', ()
     expect([iron.status, dry.status]).toEqual([201, 201])
     expect((await catalogue()).map((r) => [r.garment_name, r.rate_paise])).toEqual(expect.arrayContaining([['Jeans', 11900], ['Jeans (Steam Iron)', 1600]]))
     expect(await catalogue()).toHaveLength(2)
-    // Dry Clean reuses LNDRY's own Jeans; Steam Iron is this laundry's.
+    // Dry Clean reuses LNDRY's own Jeans; Steam Iron is its own item.
     const rows = (await query('SELECT id, created_by_vendor_id FROM garment_types WHERE id = ANY($1)', [[iron.body.data.garment_type_id, dry.body.data.garment_type_id]])).rows
+    expect(rows).toHaveLength(2)
     expect(rows.find((r) => r.id === dry.body.data.garment_type_id).created_by_vendor_id).toBeNull()
-    expect(rows.find((r) => r.id === iron.body.data.garment_type_id).created_by_vendor_id).toBe(shop.id)
     expect((await options()).prices).toHaveLength(2)
+  })
+
+  it('a new service on a garment keeps the garment\'s picture', async () => {
+    const picture = `https://img.example/${stamp}.webp`
+    const before = (await one(`SELECT id, images FROM garment_types WHERE category_id = $1 AND name = 'Blazer' AND created_by_vendor_id IS NULL`, [mens]))
+    await query('UPDATE garment_types SET images = $2 WHERE id = $1', [before.id, JSON.stringify([picture])])
+    try {
+      const made = await add({ garment_name: 'Blazer', category_id: mens, service_type_id: await serviceId('Steam Iron'), unit: 'piece', rate_paise: 4000 })
+      expect((await catalogue()).find((r) => r.garment_type_id === made.body.data.garment_type_id).garment_image_url).toBe(picture)
+      await query('UPDATE vendor_service_rates SET is_active = false WHERE garment_type_id = $1', [made.body.data.garment_type_id])
+    } finally {
+      await query('UPDATE garment_types SET images = $2 WHERE id = $1', [before.id, JSON.stringify(before.images)])
+    }
   })
 
   it('prices both on one bill', async () => {
@@ -147,6 +160,23 @@ describe.skipIf(!dbUp)('garment, category, service and unit (real database)', ()
     expect((await one('SELECT unit FROM pos_garments WHERE vendor_id = $1 AND name LIKE $2', [shop.id, 'Frock%'])).unit).toBe('piece')
   })
 
+  it('an item in a shared category is reused by the next laundry, at its own price', async () => {
+    const item = { garment_name: 'Jeans', category_id: mens, service_type_id: await serviceId('Steam Iron'), unit: 'piece' }
+    const mine = await add({ ...item, rate_paise: 2000 })
+    const theirs = await add({ ...item, rate_paise: 2500 }, other)
+    expect(theirs.body.data.garment_type_id).toBe(mine.body.data.garment_type_id)
+    const price = async (s) => (await catalogue(s)).find((r) => r.garment_name === 'Jeans (Steam Iron)').rate_paise
+    expect([await price(shop), await price(other)]).toEqual([2000, 2500])
+  })
+
+  it('a by-weight service stays out of the garments after an admin edits it', async () => {
+    const wash = await one(`SELECT id, category_id, service_type_id, garment_name FROM garment_types WHERE name = 'Wash & Fold' AND is_active LIMIT 1`)
+    const saved = await call('PUT', `/garment-types/${wash.id}`, admin, { name: 'Wash & Fold', categoryId: wash.category_id, serviceTypeId: wash.service_type_id })
+    expect(saved.body.data.name).toBe('Wash & Fold')
+    expect((await options()).garments.some((g) => /wash & fold/i.test(g.name))).toBe(false)
+    await query('UPDATE garment_types SET garment_name = $2 WHERE id = $1', [wash.id, wash.garment_name])
+  })
+
   it('refuses missing parts, bad prices, and shops without permission', async () => {
     const ok = { garment_name: 'Tie', category_id: mens, service_type_id: await serviceId('Dry Clean'), unit: 'piece', rate_paise: 100 }
     for (const patch of [{ garment_name: ' ' }, { category_id: undefined }, { category_id: 'x' }, { service_type_id: undefined }, { unit: undefined }, { unit: 'litre' }, { rate_paise: 0 }, { rate_paise: 1.5 }, { image_url: 'https://evil.example/x.png' }]) {
@@ -184,6 +214,13 @@ describe.skipIf(!dbUp)('garment, category, service and unit (real database)', ()
     const all = (await call('GET', '/admin/catalogue-options', admin)).body.data
     expect(all.vendor_categories.map((c) => c.name)).toContain(`Kids ${stamp}`)
     expect((await call('GET', '/admin/catalogue-options', shop.token)).status).toBe(403)
+
+    // Renaming a service carries over to the items sold under it; a unit is only switched off.
+    const starch = all.services.find((s) => s.name === `Starch ${stamp}` && s.vendor_name.startsWith('Item Shop 2'))
+    expect((await call('PATCH', `/admin/catalogue-options/services/${starch.id}`, admin, { name: `Stiff ${stamp}` })).status).toBe(200)
+    expect((await catalogue()).map((r) => r.garment_name)).toContain(`Frock ${stamp} (Stiff ${stamp})`)
+    await call('PATCH', `/admin/catalogue-options/services/${starch.id}`, admin, { name: `Starch ${stamp}` })
+    expect((await call('PATCH', `/admin/catalogue-options/units/${unit.body.data.id}`, admin, { name: 'Crate' })).status).toBe(400)
   })
 
   it('the admin picks a service on a shared item, and renames a shop\'s item', async () => {

@@ -29,10 +29,10 @@ export class CatalogueOptionsService {
         `SELECT DISTINCT ON (lower(COALESCE(g.garment_name, g.name)), g.category_id)
                 COALESCE(g.garment_name, g.name) AS name, g.category_id, g.unit
            FROM garment_types g
-           JOIN service_categories c ON c.id = g.category_id AND c.is_active
+           JOIN service_categories c ON c.id = g.category_id AND c.is_active AND (c.created_by_vendor_id IS NULL OR c.created_by_vendor_id = $1)
            LEFT JOIN service_types s ON s.id = g.service_type_id
-          WHERE g.is_active AND (g.created_by_vendor_id IS NULL OR g.created_by_vendor_id = $1)
-            AND NOT (g.garment_name IS NULL AND s.id IS NOT NULL AND position(lower(s.name) IN lower(g.name)) > 0)
+          WHERE g.is_active
+            AND COALESCE(position(lower(s.name) IN lower(COALESCE(g.garment_name, g.name))), 0) = 0
           ORDER BY lower(COALESCE(g.garment_name, g.name)), g.category_id, g.created_by_vendor_id NULLS FIRST, g.created_at`, id),
       query(
         `SELECT DISTINCT ON (lower(name)) id, name, sort_order FROM service_categories
@@ -69,7 +69,8 @@ export class CatalogueOptionsService {
 
   /**
    * Prices garment + category + service + unit for one laundry. Each part is an existing entry or
-   * a new name; new ones stay private to the laundry. The same item again only changes its price.
+   * a new name; a new category, service or unit stays private to the laundry. The same item again
+   * only changes its price.
    */
   async addItem(vendor, body, userId) {
     if (!vendor.can_add_garments) {
@@ -92,20 +93,25 @@ export class CatalogueOptionsService {
       const vendorServiceId = await this._vendorService(client, vendor.id, category)
 
       const name = itemName(garment, service.name, category.name)
+      // An item in a shared category is shared once added, whichever laundry added it.
       const found = await client.query(
         `SELECT id, name FROM garment_types
           WHERE category_id = $1 AND is_active AND lower(unit) = $2
-            AND (created_by_vendor_id IS NULL OR created_by_vendor_id = $3)
-            AND ((service_type_id = $4 AND lower(COALESCE(garment_name, name)) = lower($5))
-              OR (service_type_id IS NULL AND lower(name) = lower($6)))
+            AND ((service_type_id = $3 AND lower(COALESCE(garment_name, name)) = lower($4))
+              OR (service_type_id IS NULL AND lower(name) = lower($5)))
           ORDER BY created_by_vendor_id NULLS FIRST, created_at LIMIT 1`,
-        [category.id, unit.code, vendor.id, service.id, garment, name])
+        [category.id, unit.code, service.id, garment, name])
       let item = found.rows[0]
       if (!item) {
+        // No photo taken: the same garment under another service may already have a picture.
+        const picture = imageUrl || (await client.query(
+          `SELECT images->>0 AS url FROM garment_types
+            WHERE category_id = $1 AND lower(COALESCE(garment_name, name)) = lower($2) AND images->>0 IS NOT NULL
+            ORDER BY created_by_vendor_id NULLS FIRST LIMIT 1`, [category.id, garment])).rows[0]?.url
         item = (await client.query(
           `INSERT INTO garment_types (name, garment_name, slug, unit, category_id, service_type_id, is_active, created_by_vendor_id, images)
            VALUES ($1, $2, $3, $4, $5, $6, true, $7, $8::jsonb) RETURNING id, name`,
-          [name, garment, slugOf(name), unit.code, category.id, service.id, vendor.id, JSON.stringify(imageUrl ? [imageUrl] : [])])).rows[0]
+          [name, garment, slugOf(name), unit.code, category.id, service.id, vendor.id, JSON.stringify(picture ? [picture] : [])])).rows[0]
       }
       await client.query(
         `INSERT INTO vendor_service_rates (vendor_service_id, garment_type_id, rate_paise, is_active) VALUES ($1, $2, $3, true)
@@ -214,16 +220,25 @@ export class CatalogueOptionsService {
     return row
   }
 
-  /** Rename, or switch off for new items. Prices already set keep working. */
+  /** Rename (not units), or switch off for new items. Prices already set keep working. */
   async update(kind, id, body, adminUserId) {
     const { table, label, max } = KINDS[kind]
     const name = body?.name === undefined ? null : cleanName(body.name, label, { max })
     const active = typeof body?.is_active === 'boolean' ? body.is_active : null
     if (name === null && active === null) throw bad('Nothing to change')
+    // Items and past bills store the unit's own word, so a new name would not match them.
+    if (name !== null && kind === 'units') throw bad('A unit cannot be renamed. Switch it off and add a new one.')
+    const { rows: [before] } = await query(`SELECT name FROM ${table} WHERE id = $1`, [id])
+    if (!before) throw bad('Not found', 'NOT_FOUND', 404)
     const { rows: [row] } = await query(
       `UPDATE ${table} SET name = COALESCE($2, name), is_active = COALESCE($3, is_active), updated_at = NOW()
         WHERE id = $1 RETURNING id, name, is_active`, [id, name, active])
-    if (!row) throw bad('Not found', 'NOT_FOUND', 404)
+    if (kind === 'services' && row.name !== before.name) {
+      // "Shirt (Starch)" follows its service. Bills already made keep the name they were made with.
+      await query(
+        `UPDATE garment_types SET name = garment_name || ' (' || $2::text || ')', updated_at = NOW()
+          WHERE service_type_id = $1 AND name = garment_name || ' (' || $3::text || ')'`, [id, row.name, before.name])
+    }
     await this._changed(`catalogue_${kind}_updated`, row, adminUserId)
     return row
   }

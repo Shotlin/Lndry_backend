@@ -1262,13 +1262,12 @@ export class VendorsService {
     const vs = (await query('SELECT category_id FROM vendor_services WHERE id = $1 AND vendor_id = $2 AND deleted_at IS NULL', [serviceId, vendor.id])).rows[0]
     if (!vs) throw { statusCode: 404, message: 'Vendor service not found' }
 
-    // The same item (name and unit) this laundry can already see is reused.
+    // The same item (name and unit) already in the list, whoever added it, is reused.
     const existing = await query(
       `SELECT id FROM garment_types
         WHERE category_id = $1 AND is_active = true AND LOWER(name) = LOWER($2) AND LOWER(unit) = $3
-          AND (created_by_vendor_id IS NULL OR created_by_vendor_id = $4)
         ORDER BY created_by_vendor_id NULLS FIRST LIMIT 1`,
-      [vs.category_id, name, unit, vendor.id]
+      [vs.category_id, name, unit]
     )
     let gtId = existing.rows[0]?.id
     if (!gtId) {

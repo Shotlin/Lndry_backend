@@ -93,10 +93,10 @@ export class VendorOrdersService {
 
   /**
    * Compute what the vendor actually earns from an order: their service
-   * subtotal plus the delivery fee (the vendor runs their own delivery, so
-   * they keep all of it — unlike platform fee/GST/handling fee, which are
-   * LNDRY/customer-side charges the vendor never sees), minus LNDRY's
-   * commission and, if enabled, GST on that commission — mirroring how
+   * subtotal minus LNDRY's commission and, if enabled, GST on that
+   * commission. The delivery fee is LNDRY's, like the platform fee, GST and
+   * handling fee: it is not part of the payout, and `delivery_fee` is taken
+   * off the row so no vendor app can show it — mirroring how
    * Zomato/Swiggy show restaurant-partner earnings (commission computed on
    * order value only, GST charged on top of the commission itself).
    *
@@ -108,7 +108,7 @@ export class VendorOrdersService {
    * not an authoritative payout record.
    *
    * @private
-   * @param {object|object[]} orders - order row(s) with subtotal/delivery_fee
+   * @param {object|object[]} orders - order row(s) with subtotal
    * @param {string} vendorId
    */
   async _attachVendorEarnings(orders, vendorId) {
@@ -117,7 +117,6 @@ export class VendorOrdersService {
 
     for (const order of list) {
       const subtotal = Number(order.subtotal) || 0
-      const deliveryFee = Number(order.delivery_fee) || 0
 
       let commissionAmount = 0
       if (config.vendor_commission_enabled) {
@@ -137,7 +136,8 @@ export class VendorOrdersService {
       order.vendor_gst_on_commission_enabled = !!config.gst_enabled
       order.vendor_gst_rate = Number(config.gst_rate)
       order.vendor_gst_on_commission_amount = round2(gstOnCommission)
-      order.vendor_payout_amount = round2(subtotal + deliveryFee - commissionAmount - gstOnCommission)
+      order.vendor_payout_amount = round2(subtotal - commissionAmount - gstOnCommission)
+      delete order.delivery_fee
     }
 
     return orders
