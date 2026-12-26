@@ -94,12 +94,12 @@ export class VendorOrdersService {
   /**
    * Compute what the vendor actually earns from an order: their service
    * subtotal plus the express charge (Super Express, … — the laundry does
-   * that faster work and can set its own price for it), minus LNDRY's
-   * commission and, if enabled, GST on that commission. The delivery fee is LNDRY's, like the platform fee, GST and
-   * handling fee and the 60-minute pickup fee: it is not part of the payout, and `delivery_fee` is taken
-   * off the row so no vendor app can show it — mirroring how
-   * Zomato/Swiggy show restaurant-partner earnings (commission computed on
-   * order value only, GST charged on top of the commission itself).
+   * that faster work and can set its own price for it) plus the delivery fee
+   * (the laundry delivers with its own captain, so it keeps the fee in full),
+   * minus LNDRY's commission and, if enabled, GST on that commission.
+   * Commission is on the items only, never on express or delivery. The
+   * platform fee, handling fee, GST and 60-minute pickup fee are LNDRY's and
+   * are not part of the payout.
    *
    * The rate is the vendor's own `vendors.commission_rate` — the one the daily
    * settlement books (shop-financials/settlement.service.js) — so the vendor
@@ -110,7 +110,7 @@ export class VendorOrdersService {
    * This is a LIVE estimate, not a locked settlement snapshot.
    *
    * @private
-   * @param {object|object[]} orders - order row(s) with subtotal, fee_breakdown and vendor_commission_rate
+   * @param {object|object[]} orders - order row(s) with subtotal, delivery_fee, fee_breakdown and vendor_commission_rate
    * @param {string} vendorId
    */
   async _attachVendorEarnings(orders, vendorId) {
@@ -121,6 +121,7 @@ export class VendorOrdersService {
       const subtotal = Number(order.subtotal) || 0
       const feeBreakdown = typeof order.fee_breakdown === 'string' ? JSON.parse(order.fee_breakdown) : (order.fee_breakdown || {})
       const expressAmount = serviceExpressFeePaise(feeBreakdown) / 100
+      const deliveryFee = Number(order.delivery_fee) || 0
 
       const commissionRate = Number(order.vendor_commission_rate) || 0
       const commissionAmount = (subtotal * commissionRate) / 100
@@ -136,8 +137,7 @@ export class VendorOrdersService {
       order.vendor_gst_rate = Number(config.gst_rate)
       order.vendor_gst_on_commission_amount = round2(gstOnCommission)
       order.vendor_express_amount = round2(expressAmount)
-      order.vendor_payout_amount = round2(subtotal + expressAmount - commissionAmount - gstOnCommission)
-      delete order.delivery_fee
+      order.vendor_payout_amount = round2(subtotal + expressAmount + deliveryFee - commissionAmount - gstOnCommission)
     }
 
     return orders
