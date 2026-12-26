@@ -7,7 +7,7 @@ import {
 /**
  * One order through the whole laundry flow, with the customer's app connected:
  * every step must reach the app live, with the status it can then read, and the
- * customer must never receive a captain's phone number.
+ * customer gets the number of the captain who is on the order, and only then.
  */
 describe.skipIf(!DB_TESTS)('customer order tracker (real PostgreSQL + socket)', () => {
   let app, pool, socket, vendorOrders, rider, orders
@@ -34,7 +34,7 @@ describe.skipIf(!DB_TESTS)('customer order tracker (real PostgreSQL + socket)', 
     await pool?.end()
   }, 30000)
 
-  it('sends every step live and only names the captain', async () => {
+  it('sends every step live, with the contact of the current captain', async () => {
     const vendor = await seedVendor(pool, { lat: 22.5726, lng: 88.3639 })
     const customer = await seedUser(pool)
     const owner = await seedUser(pool, { name: 'Owner' })
@@ -60,7 +60,6 @@ describe.skipIf(!DB_TESTS)('customer order tracker (real PostgreSQL + socket)', 
         method: 'GET', url: `/api/v1/orders/${orderId}`, headers: { authorization: `Bearer ${token}` },
       })
       expect(res.statusCode, res.body).toBe(200)
-      expect(res.body).not.toContain(captain.phone)
       return res.json().data
     }
     const step = async (expected, action) => {
@@ -76,14 +75,17 @@ describe.skipIf(!DB_TESTS)('customer order tracker (real PostgreSQL + socket)', 
     process.env.NODE_ENV = 'development' // live events are off under 'test'
     let order = await step('PICKUP_ASSIGNED', () => vendorOrders.acceptOrder(owner.id, orderId))
     expect(order.pickupCaptainName).toBe('Ravi Captain')
-    expect(order.pickupCaptainPhone).toBeNull()
+    expect(order.pickupCaptainContact).toBe(captain.phone)
+    expect(order.pickupCaptainPhone).toBeNull() // old apps dial this from the top icon
     await step('GOING_FOR_PICKUP', () => rider.startPickup(captain.id, orderId))
     await step('PICKED_UP', () => rider._advanceOrder(orderId, captain.id, 'PICKUP_OTP_VERIFIED', 'PICKED_UP', 'PICKUP'))
-    await step('RECEIVED_AT_VENDOR', () => vendorOrders.updateProcessingStage(owner.id, orderId, 'RECEIVED_AT_VENDOR'))
+    order = await step('RECEIVED_AT_VENDOR', () => vendorOrders.updateProcessingStage(owner.id, orderId, 'RECEIVED_AT_VENDOR'))
+    expect(JSON.stringify(order)).not.toContain(captain.phone) // pickup is over
     await step('PROCESSING', () => vendorOrders.updateProcessingStage(owner.id, orderId, 'WASHING'))
     // The captain is booked in the same moment: the app shows this as "Quality check".
     order = await step('DELIVERY_ASSIGNED', () => vendorOrders.updateProcessingStage(owner.id, orderId, 'PACKED'))
     expect(order.deliveryCaptainName).toBe('Ravi Captain')
+    expect(order.deliveryCaptainContact).toBe(captain.phone)
     expect(order.deliveryCaptainPhone).toBeNull()
     await step('OUT_FOR_DELIVERY', () => rider.startDelivery(captain.id, orderId))
   }, 60000)

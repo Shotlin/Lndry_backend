@@ -1191,7 +1191,7 @@ export class OrdersService {
       // can never leak onto another order; ASSIGNED/IN_TRANSIT only — an
       // OFFERED-but-not-yet-accepted broadcast is not a real contact yet.
       query(
-        `SELECT oa.assignment_type, u.name
+        `SELECT oa.assignment_type, u.name, u.phone
          FROM order_assignments oa
          JOIN users u ON u.id = oa.employee_id
          WHERE oa.order_id = $1 AND oa.status IN ('ASSIGNED', 'IN_TRANSIT')`,
@@ -1235,11 +1235,15 @@ export class OrdersService {
 
     let pickupCaptainName = null
     let deliveryCaptainName = null
+    let pickupCaptainContact = null
+    let deliveryCaptainContact = null
     for (const row of assignmentsRes.rows) {
       if (row.assignment_type === 'PICKUP') {
         pickupCaptainName = row.name
+        pickupCaptainContact = row.phone
       } else if (row.assignment_type === 'DELIVERY') {
         deliveryCaptainName = row.name
+        deliveryCaptainContact = row.phone
       }
     }
 
@@ -1255,9 +1259,12 @@ export class OrdersService {
       payments,
       riderReevaluation,
       vendorReevaluation,
-      // Customers see the captain's name only; calls go to the LNDRY helpline.
-      // The phone fields stay (always null) because app versions already
-      // installed read them, and fall back to the helpline when they are null.
+      // The call icon beside the captain's name dials *CaptainContact, only
+      // while that captain is on this order. The old *CaptainPhone fields stay
+      // null on purpose: app versions before build 28 dial them from the TOP
+      // icon, which must always reach the LNDRY helpline.
+      pickupCaptainContact,
+      deliveryCaptainContact,
       pickupCaptainName,
       pickupCaptainPhone: null,
       deliveryCaptainName,
@@ -1374,7 +1381,7 @@ export class OrdersService {
         ? {
             id: order.riderId,
             name: order.riderName || 'Delivery partner',
-            phone: '', // never shared with the customer
+            phone: '', // legacy rider field, not used by the customer app
           }
         : null,
       riderLocation:
