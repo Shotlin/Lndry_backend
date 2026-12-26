@@ -109,6 +109,27 @@ export function serviceExpressFeePaise(feeBreakdown) {
     : 0
 }
 
+/**
+ * The charges on an order's bill that have no order column that stays right after a re-evaluation:
+ * express (one entry per speed), 60-minute pickup, tax and discount. Together with the items,
+ * delivery and platform fee they add up to the total, so the customer app can print every row.
+ */
+export function billCharges(feeBreakdown) {
+  const fb = feeBreakdown || {}
+  const reEvaluated = fb.original_subtotal_paise != null
+  const { taxPaise, discountPaise } = reEvaluated
+    ? billedTaxAndDiscount(fb)
+    : { taxPaise: Number(fb.tax_paise || 0), discountPaise: Number(fb.discount_paise || 0) }
+  const expressPaise = reEvaluated ? billedExpressFeePaise(fb) : Number(fb.express_fee_paise || 0)
+  const expressCharges = (expressSummary(fb).express_groups || []).map((g) => ({ name: g.name, feePaise: Number(g.fee_paise || 0) }))
+  return {
+    expressCharges,
+    expressPickupFeePaise: expressPaise - expressCharges.reduce((sum, g) => sum + g.feePaise, 0),
+    billedTaxPaise: taxPaise,
+    billedDiscountPaise: discountPaise,
+  }
+}
+
 /** What the apps show about express on a bill: one total, and one entry per group. */
 export function expressSummary(feeBreakdown) {
   const { discountPaise } = billedTaxAndDiscount(feeBreakdown)

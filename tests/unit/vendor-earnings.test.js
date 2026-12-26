@@ -26,9 +26,19 @@ describe('what a vendor receives for an order', () => {
     expect((await earn({ subtotal: 100, fee_breakdown: { express_fee_paise: 4900, express_pickup_fee_paise: 4900 } })).vendor_payout_amount).toBe(100)
   })
 
-  it('still takes off commission and GST on it, and works for a list', async () => {
-    const config = { vendor_commission_enabled: true, vendor_commission_type: 'PERCENT', vendor_commission_value: 10, gst_enabled: true, gst_rate: 18 }
-    const list = await earn([{ subtotal: 1000, delivery_fee: 129 }, { subtotal: 0 }], config)
+  it('takes off the commission rate settlement books for this vendor, even with the reference fee switched off', async () => {
+    const config = { vendor_commission_enabled: false, vendor_commission_type: 'PERCENT', vendor_commission_value: 25 }
+    const fee_breakdown = { express_type: { id: 's', name: 'Premium Express + Super Express' }, express_fee_paise: 63240 }
+    expect(await earn({ subtotal: '788.00', fee_breakdown, vendor_commission_rate: '10.00' }, config)).toMatchObject({
+      vendor_commission_enabled: true, vendor_commission_type: 'PERCENT', vendor_commission_rate: 10,
+      vendor_commission_amount: 78.8, vendor_express_amount: 632.4, vendor_payout_amount: 1341.6,
+    })
+    expect(await earn({ subtotal: '788.00', vendor_commission_rate: '0.00' }, config)).toMatchObject({ vendor_commission_enabled: false, vendor_payout_amount: 788 })
+  })
+
+  it('also takes off GST on the commission when it is on, and works for a list', async () => {
+    const config = { gst_enabled: true, gst_rate: 18 }
+    const list = await earn([{ subtotal: 1000, delivery_fee: 129, vendor_commission_rate: 10 }, { subtotal: 0, vendor_commission_rate: 10 }], config)
     expect(list.map((o) => o.vendor_payout_amount)).toEqual([882, 0])
   })
 })

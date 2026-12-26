@@ -1,4 +1,4 @@
-import { applyExpressChoice, expressSummary, expressTerms } from '../../utils/order-recalculation.js'
+import { applyExpressChoice, billCharges, expressSummary, expressTerms } from '../../utils/order-recalculation.js'
 import { ServiceSpeedsService } from '../service-speeds/service-speeds.service.js'
 import { randomBytes } from 'node:crypto'
 import { effectiveRadiusKm } from '../discovery/vendor-visibility.js'
@@ -1254,6 +1254,8 @@ export class OrdersService {
       amountPaidPaise,
       deliveryFeePaise: feeBreakdown.delivery_fee_paise ?? 2900,
       platformFeePaise: feeBreakdown.platform_fee_paise ?? 500,
+      // Every other row of the bill, so the app's price details add up to the total.
+      ...(order.feeBreakdown ? billCharges(feeBreakdown) : {}),
       payments,
       riderReevaluation,
       vendorReevaluation,

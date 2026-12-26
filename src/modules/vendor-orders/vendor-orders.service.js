@@ -101,15 +101,16 @@ export class VendorOrdersService {
    * Zomato/Swiggy show restaurant-partner earnings (commission computed on
    * order value only, GST charged on top of the commission itself).
    *
-   * This is a LIVE estimate computed from the vendor's current effective
-   * fee_settings (global or a per-shop override) — not a locked settlement
-   * snapshot. `vendor_commission_*` is a reference-only config (see the
-   * Fees admin page); it is not yet wired into shop-financials/
-   * settlement.service.js, so this figure is informational for the vendor,
-   * not an authoritative payout record.
+   * The rate is the vendor's own `vendors.commission_rate` — the one the daily
+   * settlement books (shop-financials/settlement.service.js) — so the vendor
+   * is shown the same commission LNDRY takes. `fee_settings.vendor_commission_*`
+   * is only a reference value and was switched off while settlement already
+   * charged 10%, which hid the deduction from vendors.
+   *
+   * This is a LIVE estimate, not a locked settlement snapshot.
    *
    * @private
-   * @param {object|object[]} orders - order row(s) with subtotal and fee_breakdown
+   * @param {object|object[]} orders - order row(s) with subtotal, fee_breakdown and vendor_commission_rate
    * @param {string} vendorId
    */
   async _attachVendorEarnings(orders, vendorId) {
@@ -121,20 +122,15 @@ export class VendorOrdersService {
       const feeBreakdown = typeof order.fee_breakdown === 'string' ? JSON.parse(order.fee_breakdown) : (order.fee_breakdown || {})
       const expressAmount = serviceExpressFeePaise(feeBreakdown) / 100
 
-      let commissionAmount = 0
-      if (config.vendor_commission_enabled) {
-        commissionAmount =
-          config.vendor_commission_type === 'PERCENT'
-            ? (subtotal * Number(config.vendor_commission_value)) / 100
-            : Number(config.vendor_commission_value)
-      }
+      const commissionRate = Number(order.vendor_commission_rate) || 0
+      const commissionAmount = (subtotal * commissionRate) / 100
       const gstOnCommission = config.gst_enabled
         ? (commissionAmount * Number(config.gst_rate)) / 100
         : 0
 
-      order.vendor_commission_enabled = !!config.vendor_commission_enabled
-      order.vendor_commission_type = config.vendor_commission_type
-      order.vendor_commission_rate = Number(config.vendor_commission_value)
+      order.vendor_commission_enabled = commissionRate > 0
+      order.vendor_commission_type = 'PERCENT'
+      order.vendor_commission_rate = commissionRate
       order.vendor_commission_amount = round2(commissionAmount)
       order.vendor_gst_on_commission_enabled = !!config.gst_enabled
       order.vendor_gst_rate = Number(config.gst_rate)
@@ -195,8 +191,10 @@ export class VendorOrdersService {
               o.estimated_amount_paise, o.payable_amount_paise, o.fee_breakdown,
               o.processing_stage, o.pickup_otp, o.delivery_otp, o.booking_type,
               o.created_at, o.updated_at,
-              u.name AS customer_name, u.phone AS customer_phone
+              u.name AS customer_name, u.phone AS customer_phone,
+              v.commission_rate AS vendor_commission_rate
        FROM orders o
+       JOIN vendors v ON v.id = o.vendor_id
        LEFT JOIN users u ON o.user_id = u.id
        LEFT JOIN vendor_slots vs ON vs.id = o.vendor_slot_id
        WHERE ${whereClause}
@@ -230,8 +228,10 @@ export class VendorOrdersService {
       `SELECT o.*, o.pickup_date::text AS pickup_date,
               vs.start_time AS pickup_slot_start_time, vs.end_time AS pickup_slot_end_time,
               u.name AS customer_name, u.phone AS customer_phone, u.email AS customer_email,
-              r.vendor_rating, r.rider_rating AS delivery_rating, r.comment AS review_comment
+              r.vendor_rating, r.rider_rating AS delivery_rating, r.comment AS review_comment,
+              v.commission_rate AS vendor_commission_rate
        FROM orders o
+       JOIN vendors v ON v.id = o.vendor_id
        LEFT JOIN users u ON o.user_id = u.id
        LEFT JOIN vendor_slots vs ON vs.id = o.vendor_slot_id
        LEFT JOIN reviews r ON r.order_id = o.id AND r.deleted_at IS NULL

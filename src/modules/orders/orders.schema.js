@@ -128,6 +128,14 @@ const orderResponseSchema = {
     amountPaidPaise: { type: 'number' },
     deliveryFeePaise: { type: 'number' },
     platformFeePaise: { type: 'number' },
+    // The rest of the bill (see billCharges): express per speed, 60-minute pickup, tax, discount.
+    expressCharges: {
+      type: 'array',
+      items: { type: 'object', properties: { name: { type: 'string' }, feePaise: { type: 'number' } } },
+    },
+    expressPickupFeePaise: { type: 'number' },
+    billedTaxPaise: { type: 'number' },
+    billedDiscountPaise: { type: 'number' },
     // Full payment history (ADVANCE + BALANCE legs, oldest first) — see the
     // comment on _enrichCustomerOrder. Declared explicitly for the exact
     // reason amountPaidPaise is above it: fast-json-stringify silently
