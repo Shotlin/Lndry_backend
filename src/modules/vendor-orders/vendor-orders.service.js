@@ -4,7 +4,7 @@ import { logger } from '../../config/logger.js'
 import { ORDER_STATUSES, validateTransition, recordOrderEvent } from '../../utils/state-machine.js'
 import { OrderOtpService } from '../order-otp/order-otp.service.js'
 import { orderQueue } from '../../config/bullmq.js'
-import { computeRecalculatedTotals, applyExpressChoice, CONTINUOUS_UNITS, computeFullBill, expressSummary, expressTerms } from '../../utils/order-recalculation.js'
+import { computeRecalculatedTotals, applyExpressChoice, CONTINUOUS_UNITS, computeFullBill, expressSummary, expressTerms, serviceExpressFeePaise } from '../../utils/order-recalculation.js'
 import { NotificationsRepository } from '../notifications/notifications.repository.js'
 import { NotificationsService } from '../notifications/notifications.service.js'
 import { FeeSettingsService } from '../fee-settings/fee-settings.service.js'
@@ -93,9 +93,10 @@ export class VendorOrdersService {
 
   /**
    * Compute what the vendor actually earns from an order: their service
-   * subtotal minus LNDRY's commission and, if enabled, GST on that
-   * commission. The delivery fee is LNDRY's, like the platform fee, GST and
-   * handling fee: it is not part of the payout, and `delivery_fee` is taken
+   * subtotal plus the express charge (Super Express, … — the laundry does
+   * that faster work and can set its own price for it), minus LNDRY's
+   * commission and, if enabled, GST on that commission. The delivery fee is LNDRY's, like the platform fee, GST and
+   * handling fee and the 60-minute pickup fee: it is not part of the payout, and `delivery_fee` is taken
    * off the row so no vendor app can show it — mirroring how
    * Zomato/Swiggy show restaurant-partner earnings (commission computed on
    * order value only, GST charged on top of the commission itself).
@@ -108,7 +109,7 @@ export class VendorOrdersService {
    * not an authoritative payout record.
    *
    * @private
-   * @param {object|object[]} orders - order row(s) with subtotal
+   * @param {object|object[]} orders - order row(s) with subtotal and fee_breakdown
    * @param {string} vendorId
    */
   async _attachVendorEarnings(orders, vendorId) {
@@ -117,6 +118,8 @@ export class VendorOrdersService {
 
     for (const order of list) {
       const subtotal = Number(order.subtotal) || 0
+      const feeBreakdown = typeof order.fee_breakdown === 'string' ? JSON.parse(order.fee_breakdown) : (order.fee_breakdown || {})
+      const expressAmount = serviceExpressFeePaise(feeBreakdown) / 100
 
       let commissionAmount = 0
       if (config.vendor_commission_enabled) {
@@ -136,7 +139,8 @@ export class VendorOrdersService {
       order.vendor_gst_on_commission_enabled = !!config.gst_enabled
       order.vendor_gst_rate = Number(config.gst_rate)
       order.vendor_gst_on_commission_amount = round2(gstOnCommission)
-      order.vendor_payout_amount = round2(subtotal - commissionAmount - gstOnCommission)
+      order.vendor_express_amount = round2(expressAmount)
+      order.vendor_payout_amount = round2(subtotal + expressAmount - commissionAmount - gstOnCommission)
       delete order.delivery_fee
     }
 
