@@ -31,7 +31,7 @@ describe('what a vendor receives for an order', () => {
     const fee_breakdown = { express_type: { id: 's', name: 'Premium Express + Super Express' }, express_fee_paise: 63240 }
     expect(await earn({ subtotal: '788.00', delivery_fee: '129.00', fee_breakdown, vendor_commission_rate: '10.00' }, config)).toMatchObject({
       vendor_commission_enabled: true, vendor_commission_type: 'PERCENT', vendor_commission_rate: 10,
-      vendor_commission_amount: 78.8, vendor_express_amount: 632.4, vendor_payout_amount: 1470.6,
+      vendor_commission_amount: 142.04, vendor_express_amount: 632.4, vendor_payout_amount: 1407.36,
     })
     expect(await earn({ subtotal: '788.00', vendor_commission_rate: '0.00' }, config)).toMatchObject({ vendor_commission_enabled: false, vendor_payout_amount: 788 })
   })

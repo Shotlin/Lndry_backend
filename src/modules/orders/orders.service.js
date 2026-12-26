@@ -1191,7 +1191,7 @@ export class OrdersService {
       // can never leak onto another order; ASSIGNED/IN_TRANSIT only — an
       // OFFERED-but-not-yet-accepted broadcast is not a real contact yet.
       query(
-        `SELECT oa.assignment_type, u.name, u.phone
+        `SELECT oa.assignment_type, u.name
          FROM order_assignments oa
          JOIN users u ON u.id = oa.employee_id
          WHERE oa.order_id = $1 AND oa.status IN ('ASSIGNED', 'IN_TRANSIT')`,
@@ -1234,16 +1234,12 @@ export class OrdersService {
     }))
 
     let pickupCaptainName = null
-    let pickupCaptainPhone = null
     let deliveryCaptainName = null
-    let deliveryCaptainPhone = null
     for (const row of assignmentsRes.rows) {
       if (row.assignment_type === 'PICKUP') {
         pickupCaptainName = row.name
-        pickupCaptainPhone = row.phone
       } else if (row.assignment_type === 'DELIVERY') {
         deliveryCaptainName = row.name
-        deliveryCaptainPhone = row.phone
       }
     }
 
@@ -1259,12 +1255,14 @@ export class OrdersService {
       payments,
       riderReevaluation,
       vendorReevaluation,
-      // The customer order-details call button — see orders.schema.js.
-      // Null unless a captain is genuinely, currently assigned to that leg.
+      // Customers see the captain's name only; calls go to the LNDRY helpline.
+      // The phone fields stay (always null) because app versions already
+      // installed read them, and fall back to the helpline when they are null.
       pickupCaptainName,
-      pickupCaptainPhone,
+      pickupCaptainPhone: null,
       deliveryCaptainName,
-      deliveryCaptainPhone,
+      deliveryCaptainPhone: null,
+      riderPhone: null,
     }
   }
 
@@ -1376,7 +1374,7 @@ export class OrdersService {
         ? {
             id: order.riderId,
             name: order.riderName || 'Delivery partner',
-            phone: order.riderPhone || '',
+            phone: '', // never shared with the customer
           }
         : null,
       riderLocation:

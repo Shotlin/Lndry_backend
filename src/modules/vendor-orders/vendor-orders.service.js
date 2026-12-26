@@ -33,7 +33,7 @@ function round2(value) {
  * - Auto-assign delivery employees on PACKED
  */
 /** One newly billed line: its speed priced in, with the bag contents and note. */
-function buildBillLine(rate, line, speeds) {
+export function buildBillLine(rate, line, speeds) {
   const unit = String(rate.unit || 'piece').toLowerCase()
   const byWeight = CONTINUOUS_UNITS.has(unit)
   if (!byWeight && !Number.isInteger(line.quantity)) {
@@ -61,14 +61,22 @@ function buildBillLine(rate, line, speeds) {
     throw { statusCode: 400, message: `The garments listed for ${rate.name} must add up to the quantity`, code: 'VALIDATION_ERROR' }
   }
 
+  // Curtains and carpets measured in sq ft: the laundry may price this piece per sq ft.
+  // Never for clothes the customer already booked, which keep their booked price.
+  const ownRate = line.rate_paise != null && unit === 'sqft' && !line.from_order_line_id ? line.rate_paise : null
+  if (ownRate != null && !(Number.isInteger(ownRate) && ownRate > 0 && ownRate <= 10000000)) {
+    throw { statusCode: 400, message: 'Enter a price between ₹0.01 and ₹1,00,000', code: 'VALIDATION_ERROR' }
+  }
+  const baseRate = ownRate ?? rate.rate_paise
+
   const surchargeBps = speed?.surchargeBps ?? 0
   return {
     garmentTypeId: rate.garment_type_id,
     name: rate.name,
     unit: rate.unit,
-    ratePaise: Math.round((rate.rate_paise * (10000 + surchargeBps)) / 10000),
+    ratePaise: Math.round((baseRate * (10000 + surchargeBps)) / 10000),
     quantity: line.quantity,
-    baseRatePaise: rate.rate_paise,
+    baseRatePaise: baseRate,
     imageUrl: rate.image_url || null,
     serviceSpeedId: speed?.id ?? null,
     serviceSpeedName: speed?.name ?? null,
@@ -124,7 +132,8 @@ export class VendorOrdersService {
       const deliveryFee = Number(order.delivery_fee) || 0
 
       const commissionRate = Number(order.vendor_commission_rate) || 0
-      const commissionAmount = (subtotal * commissionRate) / 100
+      // Commission is on the items and the express charge; the delivery fee is all the vendor's.
+      const commissionAmount = ((subtotal + expressAmount) * commissionRate) / 100
       const gstOnCommission = config.gst_enabled
         ? (commissionAmount * Number(config.gst_rate)) / 100
         : 0

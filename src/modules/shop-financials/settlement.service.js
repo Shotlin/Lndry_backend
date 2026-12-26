@@ -25,7 +25,7 @@ import {
  *
  * What a vendor is owed (decided 2026-12-26):
  *   gross_revenue       = items + express charge + delivery fee
- *   platform_commission = items * commission_rate / 100
+ *   platform_commission = (items + express charge) * commission_rate / 100
  *   net = payout        = gross_revenue - platform_commission - refund_amount
  *
  *   The laundry delivers with its own captain, so the delivery fee is the
@@ -345,7 +345,7 @@ export class SettlementService {
       // Refund flow lands later (out of scope for task 9.1 — see brief).
       const refundAmount = 0
       const platformCommission = SettlementService.computeCommission(
-        agg.itemsRevenue,
+        agg.commissionBase,
         rate
       )
       const netRevenue = SettlementService.computeNetRevenue(
@@ -505,7 +505,7 @@ export class SettlementService {
         const subtotal = Number(order.subtotal) || 0
         if (subtotal < 0.01) continue
 
-        const commissionAmount = Math.round(subtotal * commissionRate) / 100
+        const commissionAmount = Math.round((subtotal + (Number(order.express_charge) || 0)) * commissionRate) / 100
         await this.transactionWriter.recordSettlementEntries(client, {
           shopId,
           orderId: order.id,

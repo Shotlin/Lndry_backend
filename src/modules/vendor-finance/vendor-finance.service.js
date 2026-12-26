@@ -1,4 +1,4 @@
-import { billedExpressFeePaise, billedTaxAndDiscount } from '../../utils/order-recalculation.js'
+import { billedExpressFeePaise, billedTaxAndDiscount, serviceExpressFeePaise } from '../../utils/order-recalculation.js'
 import { VendorFinanceRepository } from './vendor-finance.repository.js'
 
 /**
@@ -353,7 +353,7 @@ export class VendorFinanceService {
       platform.deliveryFeesPaise += money.deliveryPaise
       platform.platformFeesPaise += money.platformPaise
       platform.expressFeesPaise += money.expressPaise
-      if (order.status === 'DELIVERED') deliveredItemsPaise += money.subtotalPaise
+      if (order.status === 'DELIVERED') deliveredItemsPaise += money.subtotalPaise + serviceExpressFeePaise(parseJson(order.fee_breakdown, {}) || {})
 
       const paid = int(order.paid_paise)
       const settled = order.payment_status === 'PAID' || paid >= money.totalPaise
@@ -422,7 +422,7 @@ export class VendorFinanceService {
         commission: {
           ratePercent: rate,
           estimatedOnDeliveredPaise: rate == null ? null : Math.round((deliveredItemsPaise * rate) / 100),
-          basis: 'Vendor commission rate × delivered item value. The settled figures below are the platform\'s own records.',
+          basis: 'Vendor commission rate × delivered item and express value. The settled figures below are the platform\'s own records.',
         },
         settlement,
         outstandingNow: { amountPaise: outstandingNow, orders: openOrders.length },

@@ -127,8 +127,8 @@ export class ShopFinancialsWriteRepository {
    * gross_revenue is everything on the bill that belongs to the vendor: the
    * items, the express charge and the delivery fee (the laundry delivers with
    * its own captain) — the same parts as "You'll Receive" in the vendor app
-   * (VendorOrdersService#_attachVendorEarnings). items_revenue is the items
-   * alone, which is what commission is taken on. delivery_costs is 0 because
+   * (VendorOrdersService#_attachVendorEarnings). commission_base is the items
+   * plus express, which is what commission is taken on. delivery_costs is 0 because
    * LNDRY delivers nothing for the vendor, so there is nothing to deduct.
    *
    * Uses the existing index on (vendor_id, status, created_at DESC) — note
@@ -138,13 +138,13 @@ export class ShopFinancialsWriteRepository {
    * @param {string} shopId
    * @param {Date|string} periodStart - Inclusive (UTC)
    * @param {Date|string} periodEnd   - Exclusive (UTC)
-   * @returns {Promise<{itemsRevenue: number, grossRevenue: number, totalOrders: number, deliveryCosts: number}>}
+   * @returns {Promise<{commissionBase: number, grossRevenue: number, totalOrders: number, deliveryCosts: number}>}
    */
   async aggregateDeliveredOrders(shopId, periodStart, periodEnd) {
     const { rows } = await query(
       `SELECT
          COUNT(*)::int                                AS total_orders,
-         COALESCE(SUM(subtotal), 0)::numeric(12,2)    AS items_revenue,
+         COALESCE(SUM(subtotal + ${EXPRESS_CHARGE_SQL}), 0)::numeric(12,2) AS commission_base,
          COALESCE(SUM(subtotal + ${EXPRESS_CHARGE_SQL} + COALESCE(delivery_fee, 0)), 0)::numeric(12,2) AS gross_revenue
        FROM orders
        WHERE vendor_id = $1
@@ -156,7 +156,7 @@ export class ShopFinancialsWriteRepository {
     const r = rows[0] || {}
     return {
       totalOrders: Number(r.total_orders) || 0,
-      itemsRevenue: Number(r.items_revenue) || 0,
+      commissionBase: Number(r.commission_base) || 0,
       grossRevenue: Number(r.gross_revenue) || 0,
       deliveryCosts: 0,
     }

@@ -252,6 +252,8 @@ export default async function vendorOrdersRoutes(fastify) {
                 quantity: { type: 'number', exclusiveMinimum: 0 },
                 // full_bill only: the order line these clothes came from (keeps its booked price).
                 from_order_line_id: { type: 'string', format: 'uuid' },
+                // Sq ft items only: the laundry's price per sq ft for this bill.
+                rate_paise: { type: 'integer', minimum: 1, maximum: 10000000 },
                 // Regular when omitted. Priced server-side.
                 service_speed_id: { type: 'string', format: 'uuid' },
                 // What is inside a weighed bag.

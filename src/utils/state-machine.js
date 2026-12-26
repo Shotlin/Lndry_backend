@@ -222,10 +222,11 @@ export async function recordOrderEvent(client, {
   note = null,
   requestId = null
 }) {
-  await client.query(
+  const inserted = await client.query(
     `INSERT INTO order_events 
        (order_id, old_status, new_status, actor_id, actor_role, note, request_id, timestamp)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())`,
+     VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+     RETURNING id`,
     [orderId, oldStatus, newStatus, actorId, actorRole, note, requestId]
   )
 
@@ -250,6 +251,10 @@ export async function recordOrderEvent(client, {
   if (newStatus !== oldStatus) {
     const { scheduleLifecycleNotification } = await import('../modules/lifecycle-notifications/lifecycle-jobs.js')
     scheduleLifecycleNotification(orderId, oldStatus, newStatus)
+
+    // And it moves the tracker in the customer's open app, on every step.
+    const { scheduleOrderStatusLive } = await import('../modules/orders/order-status-live.js')
+    scheduleOrderStatusLive(orderId, inserted?.rows?.[0]?.id)
   }
 }
 

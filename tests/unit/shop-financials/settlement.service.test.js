@@ -124,7 +124,7 @@ describe('SettlementService period helpers', () => {
 function makeMockedService(overrides = {}) {
   const writeRepository = {
     aggregateDeliveredOrders: vi.fn().mockResolvedValue({
-      itemsRevenue: 1000,
+      commissionBase: 1000,
       grossRevenue: 1300, // + express 200 + delivery 100
       totalOrders: 4,
       deliveryCosts: 0,
@@ -162,7 +162,7 @@ describe('SettlementService.settleShopForPeriod — DAILY', () => {
       { commissionRate: 10 }
     )
     expect(result.row).toBeDefined()
-    // commission = 1000 * 10 / 100 = 100 (items only)
+    // commission = 1000 * 10 / 100 = 100 (items + express)
     // net        = 1300 - 100 = 1200
     // avg        = 1300 / 4 = 325
     expect(result.row.platformCommission).toBe(100)
@@ -186,7 +186,7 @@ describe('SettlementService.settleShopForPeriod — DAILY', () => {
     const svc = makeMockedService({
       writeRepository: {
         aggregateDeliveredOrders: vi.fn().mockResolvedValue({
-          itemsRevenue: 0,
+          commissionBase: 0,
           grossRevenue: 0,
           totalOrders: 0,
           deliveryCosts: 0,
@@ -293,7 +293,7 @@ describe('SettlementService.runDailySettlement', () => {
     svc.writeRepo.aggregateDeliveredOrders = vi
       .fn()
       .mockRejectedValueOnce(new Error('boom'))
-      .mockResolvedValueOnce({ itemsRevenue: 100, grossRevenue: 100, totalOrders: 1, deliveryCosts: 0 })
+      .mockResolvedValueOnce({ commissionBase: 100, grossRevenue: 100, totalOrders: 1, deliveryCosts: 0 })
 
     const summary = await svc.runDailySettlement({
       date: new Date('2024-03-15T03:00:00.000Z'),
