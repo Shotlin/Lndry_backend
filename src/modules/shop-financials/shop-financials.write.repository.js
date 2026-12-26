@@ -21,6 +21,15 @@ import { query, getClient } from '../../config/database.js'
  * unique constraint added by migration 034. Re-running a settlement for
  * the same period overwrites the same row instead of creating duplicates.
  */
+/**
+ * The express (service speed) charge of an order in rupees, without the 60-minute pickup fee.
+ * The SQL twin of `serviceExpressFeePaise` in utils/order-recalculation.js.
+ */
+export const EXPRESS_CHARGE_SQL = `(CASE WHEN jsonb_typeof(fee_breakdown->'express_type') = 'object'
+  THEN (COALESCE((fee_breakdown->>'express_fee_paise')::numeric, 0)
+      - COALESCE((fee_breakdown->>'express_pickup_fee_paise')::numeric, 0)) / 100
+  ELSE 0 END)`
+
 export class ShopFinancialsWriteRepository {
   /**
    * Columns the write repository ever returns. Kept narrow on purpose —
@@ -115,11 +124,12 @@ export class ShopFinancialsWriteRepository {
    * Aggregate DELIVERED orders for a single shop within a half-open
    * `[periodStart, periodEnd)` UTC window.
    *
-   * gross_revenue uses `subtotal` to match the design.md "gross revenue"
-   * definition — the customer-facing pre-fee value of garment_rates sold. The
-   * fee/cost breakdown is captured separately (delivery_costs comes from
-   * delivery_fee; platform commission is computed downstream from the
-   * shop's commission_rate).
+   * gross_revenue is everything on the bill that belongs to the vendor: the
+   * items, the express charge and the delivery fee (the laundry delivers with
+   * its own captain) — the same parts as "You'll Receive" in the vendor app
+   * (VendorOrdersService#_attachVendorEarnings). items_revenue is the items
+   * alone, which is what commission is taken on. delivery_costs is 0 because
+   * LNDRY delivers nothing for the vendor, so there is nothing to deduct.
    *
    * Uses the existing index on (vendor_id, status, created_at DESC) — note
    * the WHERE filters by status and vendor_id which the index can serve;
@@ -128,14 +138,14 @@ export class ShopFinancialsWriteRepository {
    * @param {string} shopId
    * @param {Date|string} periodStart - Inclusive (UTC)
    * @param {Date|string} periodEnd   - Exclusive (UTC)
-   * @returns {Promise<{grossRevenue: number, totalOrders: number, deliveryCosts: number}>}
+   * @returns {Promise<{itemsRevenue: number, grossRevenue: number, totalOrders: number, deliveryCosts: number}>}
    */
   async aggregateDeliveredOrders(shopId, periodStart, periodEnd) {
     const { rows } = await query(
       `SELECT
          COUNT(*)::int                                AS total_orders,
-         COALESCE(SUM(subtotal), 0)::numeric(12,2)    AS gross_revenue,
-         COALESCE(SUM(delivery_fee), 0)::numeric(10,2) AS delivery_costs
+         COALESCE(SUM(subtotal), 0)::numeric(12,2)    AS items_revenue,
+         COALESCE(SUM(subtotal + ${EXPRESS_CHARGE_SQL} + COALESCE(delivery_fee, 0)), 0)::numeric(12,2) AS gross_revenue
        FROM orders
        WHERE vendor_id = $1
          AND status = 'DELIVERED'
@@ -146,8 +156,9 @@ export class ShopFinancialsWriteRepository {
     const r = rows[0] || {}
     return {
       totalOrders: Number(r.total_orders) || 0,
+      itemsRevenue: Number(r.items_revenue) || 0,
       grossRevenue: Number(r.gross_revenue) || 0,
-      deliveryCosts: Number(r.delivery_costs) || 0,
+      deliveryCosts: 0,
     }
   }
 

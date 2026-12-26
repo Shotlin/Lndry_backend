@@ -322,6 +322,9 @@ export class ShopTransactionsRepository {
    *   - `type`      must be in V2 ∪ legacy union (migration 045 CHECK)
    *   - `direction` must be in {CREDIT, DEBIT}
    *   - `status`    must be in {PENDING, POSTED, REVERSED}
+   * created_at is the real clock, not the transaction's start: the latest row
+   * holds the balance, and several entries are written in one transaction.
+   *
    * On invalid input we throw a TypeError with code `LEDGER_VALIDATION_ERROR`
    * before issuing the INSERT so the caller can surface a clean 400 to the
    * client without burning a round-trip on a CHECK violation.
@@ -379,11 +382,11 @@ export class ShopTransactionsRepository {
       `INSERT INTO shop_transactions (
          vendor_id, type, amount, balance_after,
          reference_type, reference_id, description, created_by,
-         direction, status, metadata, rider_id, order_id
+         direction, status, metadata, rider_id, order_id, created_at
        ) VALUES (
          $1, $2, $3, $4,
          $5, $6, $7, $8,
-         $9, $10, $11::jsonb, $12, $13
+         $9, $10, $11::jsonb, $12, $13, clock_timestamp()
        )
        RETURNING ${ShopTransactionsRepository.SELECT_COLUMNS}`,
       [

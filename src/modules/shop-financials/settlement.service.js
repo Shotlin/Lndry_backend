@@ -1,6 +1,6 @@
 import { logger } from '../../config/logger.js'
 import { getClient } from '../../config/database.js'
-import { ShopFinancialsWriteRepository } from './shop-financials.write.repository.js'
+import { EXPRESS_CHARGE_SQL, ShopFinancialsWriteRepository } from './shop-financials.write.repository.js'
 import { ShopFinancialsService } from './shop-financials.service.js'
 import { ShopFinancialsRepository } from './shop-financials.repository.js'
 import { TransactionWriterService } from '../../../archived_modules/shop-finance/transaction-writer.service.js'
@@ -23,16 +23,14 @@ import {
  *   - Property test 8 (Financial Formula) can drive them with fast-check
  *   - Unit tests can verify formulas without spinning up DB or Redis
  *
- * gross_revenue choice (per design.md "Settlement Worker" + task brief):
- *   gross_revenue = SUM(orders.subtotal)
+ * What a vendor is owed (decided 2026-12-26):
+ *   gross_revenue       = items + express charge + delivery fee
+ *   platform_commission = items * commission_rate / 100
+ *   net = payout        = gross_revenue - platform_commission - refund_amount
  *
- *   Rationale: design.md and Req 6.3 define platform_commission as
- *   `gross_revenue * commission_rate / 100`, and Req 6.4 defines net as
- *   `gross - commission - delivery_costs - refund_amount`. Using subtotal
- *   keeps "gross" purely the merchandise value and lets commission /
- *   delivery_costs / refunds remain explicit deductions, matching the
- *   ledger semantics (ORDER_REVENUE = subtotal, COMMISSION_DEBIT =
- *   commission_rate * subtotal, DELIVERY_COST = delivery_fee).
+ *   The laundry delivers with its own captain, so the delivery fee is the
+ *   vendor's and no delivery cost is deducted (delivery_costs = 0). This is
+ *   the same sum the vendor app shows as "You'll Receive".
  *
  * Resource budget (Req 14.6, 14.11):
  *   - Worker concurrency 1 (financial writes serialized)
@@ -347,7 +345,7 @@ export class SettlementService {
       // Refund flow lands later (out of scope for task 9.1 — see brief).
       const refundAmount = 0
       const platformCommission = SettlementService.computeCommission(
-        agg.grossRevenue,
+        agg.itemsRevenue,
         rate
       )
       const netRevenue = SettlementService.computeNetRevenue(
@@ -461,8 +459,8 @@ export class SettlementService {
 
   /**
    * Task 8.2: Fetch individual delivered orders for the period and insert
-   * V2 transaction entries (ORDER_REVENUE, PLATFORM_COMMISSION, and
-   * conditional DELIVERY_FEE + RIDER_COST) per order in one transaction.
+   * V2 transaction entries (ORDER_REVENUE = items + express,
+   * PLATFORM_COMMISSION, and DELIVERY_FEE) per order in one transaction.
    *
    * Best-effort: failures are logged but do not abort the settlement.
    * The financial aggregation (UPSERT) still runs from the aggregate query.
@@ -488,7 +486,7 @@ export class SettlementService {
       // shop_financials but 12 ledger rows (2x the correct 6) in
       // shop_transactions.
       const { rows: orders } = await client.query(
-        `SELECT o.id, o.subtotal, o.delivery_fee, o.rider_id
+        `SELECT o.id, o.subtotal, o.delivery_fee, ${EXPRESS_CHARGE_SQL} AS express_charge
            FROM orders o
           WHERE o.vendor_id = $1
             AND o.status = 'DELIVERED'
@@ -508,18 +506,12 @@ export class SettlementService {
         if (subtotal < 0.01) continue
 
         const commissionAmount = Math.round(subtotal * commissionRate) / 100
-        const deliveryFee = Number(order.delivery_fee) || 0
-        // Rider cost equals delivery fee in the standard model
-        const riderCost = deliveryFee
-
         await this.transactionWriter.recordSettlementEntries(client, {
           shopId,
           orderId: order.id,
-          subtotal,
+          subtotal: SettlementService._round2(subtotal + (Number(order.express_charge) || 0)),
           commissionAmount,
-          deliveryFee,
-          riderCost,
-          riderId: order.rider_id || null,
+          deliveryFee: Number(order.delivery_fee) || 0,
         })
       }
 

@@ -124,9 +124,10 @@ describe('SettlementService period helpers', () => {
 function makeMockedService(overrides = {}) {
   const writeRepository = {
     aggregateDeliveredOrders: vi.fn().mockResolvedValue({
-      grossRevenue: 1000,
+      itemsRevenue: 1000,
+      grossRevenue: 1300, // + express 200 + delivery 100
       totalOrders: 4,
-      deliveryCosts: 50,
+      deliveryCosts: 0,
     }),
     sumDailyRows: vi.fn().mockResolvedValue({
       dailyCount: 7,
@@ -161,16 +162,16 @@ describe('SettlementService.settleShopForPeriod — DAILY', () => {
       { commissionRate: 10 }
     )
     expect(result.row).toBeDefined()
-    // commission = 1000 * 10 / 100 = 100
-    // net        = 1000 - 100 - 50 - 0 = 850
-    // avg        = 1000 / 4 = 250
+    // commission = 1000 * 10 / 100 = 100 (items only)
+    // net        = 1300 - 100 = 1200
+    // avg        = 1300 / 4 = 325
     expect(result.row.platformCommission).toBe(100)
-    expect(result.row.netRevenue).toBe(850)
-    expect(result.row.payoutAmount).toBe(850)
-    expect(result.row.avgOrderValue).toBe(250)
+    expect(result.row.netRevenue).toBe(1200)
+    expect(result.row.payoutAmount).toBe(1200)
+    expect(result.row.avgOrderValue).toBe(325)
     expect(result.row.totalOrders).toBe(4)
-    expect(result.row.grossRevenue).toBe(1000)
-    expect(result.row.deliveryCosts).toBe(50)
+    expect(result.row.grossRevenue).toBe(1300)
+    expect(result.row.deliveryCosts).toBe(0)
     expect(result.row.refundAmount).toBe(0)
     expect(svc.financialsService.invalidateForShop).toHaveBeenCalledWith('shop-1')
   })
@@ -185,6 +186,7 @@ describe('SettlementService.settleShopForPeriod — DAILY', () => {
     const svc = makeMockedService({
       writeRepository: {
         aggregateDeliveredOrders: vi.fn().mockResolvedValue({
+          itemsRevenue: 0,
           grossRevenue: 0,
           totalOrders: 0,
           deliveryCosts: 0,
@@ -291,7 +293,7 @@ describe('SettlementService.runDailySettlement', () => {
     svc.writeRepo.aggregateDeliveredOrders = vi
       .fn()
       .mockRejectedValueOnce(new Error('boom'))
-      .mockResolvedValueOnce({ grossRevenue: 100, totalOrders: 1, deliveryCosts: 0 })
+      .mockResolvedValueOnce({ itemsRevenue: 100, grossRevenue: 100, totalOrders: 1, deliveryCosts: 0 })
 
     const summary = await svc.runDailySettlement({
       date: new Date('2024-03-15T03:00:00.000Z'),
