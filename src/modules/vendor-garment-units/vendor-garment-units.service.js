@@ -3,7 +3,8 @@ import { VendorGarmentUnitsRepository } from './vendor-garment-units.repository.
 import { VendorProductionTasksService } from '../vendor-production-tasks/vendor-production-tasks.service.js'
 
 const GARMENT_UNIT_STATES = ['INTAKE', 'SORTED', 'PROCESSING', 'QC', 'REWASH', 'ASSEMBLY', 'RACKED', 'DISPATCHED', 'DELIVERED', 'MISSING', 'DAMAGED', 'CANCELLED']
-const PIECE_UNITS = new Set(['piece', 'pair', 'pc', 'pcs'])
+// Anything not weighed or measured is counted, including units laundries add (set, bundle, …).
+const MEASURED_UNITS = new Set(['', 'kg', 'sqft', 'meter'])
 const REASON_REQUIRED_STATES = new Set(['REWASH', 'MISSING', 'DAMAGED'])
 
 /**
@@ -25,7 +26,7 @@ export class VendorGarmentUnitsService {
   async generate(vendorId, actor, input) {
     const line = await this.repo.findOrderLine(vendorId, input.orderLineId)
     if (!line) return { success: false, message: 'Order line not found for this vendor', code: 'NOT_FOUND' }
-    if (!PIECE_UNITS.has(String(line.unit || '').toLowerCase())) {
+    if (MEASURED_UNITS.has(String(line.unit || '').toLowerCase())) {
       return { success: false, message: `This line is billed by ${line.unit || 'weight'}, not by piece — use the bag/container tagging endpoint instead`, code: 'NOT_PIECE_BASED' }
     }
     const already = await this.repo.existingSequenceCount(line.id)

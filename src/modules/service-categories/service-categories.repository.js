@@ -12,7 +12,7 @@ export class CategoriesRepository {
       `SELECT c.id, c.name, c.slug, c.description, c.image_url, c.parent_id, c.sort_order, c.is_active, c.created_at,
               (SELECT COUNT(*)::int FROM garment_types p WHERE p.category_id = c.id AND p.is_active = true AND p.created_by_vendor_id IS NULL) AS product_count
        FROM service_categories c
-       WHERE c.is_active = true
+       WHERE c.is_active = true AND c.created_by_vendor_id IS NULL
        ORDER BY c.sort_order ASC, c.name ASC`
     )
     return rows

@@ -52,6 +52,9 @@ export const listProductsSchema = {
               low_stock_threshold: { type: 'integer' },
               category_id: { type: 'string', nullable: true },
               category_name: { type: 'string', nullable: true },
+              garment_name: { type: 'string', nullable: true },
+              service_type_id: { type: 'string', nullable: true },
+              service_name: { type: 'string', nullable: true },
               // Product family / option fields (Phase 1 contract).
               // Declared here because Fastify's response serializer
               // (fast-json-stringify) drops any property not present in the
@@ -148,7 +151,9 @@ export const createProductSchema = {
       costPrice: { type: 'number', minimum: 0 },
       categoryId: { type: 'string', format: 'uuid' },
       stock: { type: 'integer', minimum: 0, default: 0 },
-      unit: { type: 'string', enum: ['kg', 'g', 'l', 'ml', 'piece', 'pair', 'sqft', 'meter', 'pack', 'dozen', 'box'] },
+      // One of the admin's billing units (billing_units.code).
+      unit: { type: 'string', minLength: 1, maxLength: 20 },
+      serviceTypeId: { type: 'string', format: 'uuid' },
       sku: { type: 'string', maxLength: 100 },
       barcode: { type: 'string', maxLength: 100 },
       thumbnailUrl: { type: 'string' },
@@ -243,7 +248,9 @@ export const updateProductSchema = {
       costPrice: { type: 'number', minimum: 0 },
       categoryId: { type: 'string', format: 'uuid' },
       stock: { type: 'integer', minimum: 0 },
-      unit: { type: 'string', enum: ['kg', 'g', 'l', 'ml', 'piece', 'pair', 'sqft', 'meter', 'pack', 'dozen', 'box'] },
+      // One of the admin's billing units (billing_units.code).
+      unit: { type: 'string', minLength: 1, maxLength: 20 },
+      serviceTypeId: { type: 'string', format: 'uuid' },
       sku: { type: 'string', maxLength: 100 },
       barcode: { type: 'string', maxLength: 100 },
       thumbnailUrl: { type: 'string' },

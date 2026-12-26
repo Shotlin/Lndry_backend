@@ -5,6 +5,7 @@ import { logger } from '../../config/logger.js'
 import { normalizeCloudinaryDeliveryUrl } from '../../config/cloudinary.js'
 import { AllocationService } from '../allocation/allocation.service.js'
 import { AllocationRepository } from '../allocation/allocation.repository.js'
+import { describeItem } from '../catalogue-options/catalogue-options.service.js'
 
 const CACHE_TTL_LIST = 600     // 10 min for lists
 const CACHE_TTL_FEATURED = 1800 // 30 min for featured
@@ -487,10 +488,12 @@ export class ProductsService {
    * Create product [ADMIN]
    */
   async create(data) {
-    const productData = {
-      ...data,
-      slug: generateSlug(data.name),
+    const productData = { ...data }
+    if (data.serviceTypeId) {
+      productData.garmentName = data.name
+      productData.name = await describeItem({ garment: data.name, serviceTypeId: data.serviceTypeId, categoryId: data.categoryId })
     }
+    productData.slug = generateSlug(productData.name)
 
     const product = await this.repo.create(productData)
 
@@ -510,6 +513,11 @@ export class ProductsService {
     if (!existing) return { success: false, message: 'Product not found' }
 
     const updateData = { ...data }
+    // With a service picked, `name` is the plain garment; the full name is put together here.
+    if (data.serviceTypeId && data.name) {
+      updateData.garmentName = data.name
+      updateData.name = await describeItem({ garment: data.name, serviceTypeId: data.serviceTypeId, categoryId: data.categoryId || existing.category_id })
+    }
 
     // Re-generate slug if name changed
     if (updateData.name && updateData.name !== existing.name) {

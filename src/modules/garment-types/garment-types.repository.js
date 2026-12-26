@@ -249,10 +249,12 @@ export class ProductsRepository {
         p.custom_badges, p.display_delivery_minutes,
         p.avg_rating, p.rating_count, p.net_quantity,
         c.name AS category_name,
+        COALESCE(p.garment_name, p.name) AS garment_name, p.service_type_id, st.name AS service_name,
         pf.name AS family_name,
         ${optionCountExpr} AS option_count
        FROM garment_types p
        LEFT JOIN service_categories c ON c.id = p.category_id
+       LEFT JOIN service_types st ON st.id = p.service_type_id
        LEFT JOIN product_families pf ON pf.id = p.product_family_id
        WHERE ${where}
        ORDER BY ${orderBy}
@@ -909,8 +911,9 @@ export class ProductsRepository {
          vendor_name, vendor_address, vendor_fssai, return_policy,
          avg_rating, rating_count, is_authentic,
          product_family_id, option_label, option_sort_order, is_default_option,
-         food_type, origin_tag, custom_badges, display_delivery_minutes)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42)
+         food_type, origin_tag, custom_badges, display_delivery_minutes,
+         garment_name, service_type_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44)
        RETURNING id, name, slug, NULL::numeric AS price, NULL::numeric AS sale_price, stock_quantity, unit,
                  (images->>0) AS thumbnail_url, category_id, is_featured, is_active, sku, created_at`,
       [
@@ -937,6 +940,7 @@ export class ProductsRepository {
         data.foodType || 'NONE', data.originTag || 'NONE',
         JSON.stringify(data.customBadges || []),
         data.displayDeliveryMinutes || null,
+        data.garmentName || null, data.serviceTypeId || null,
       ]
     )
 
@@ -953,6 +957,7 @@ export class ProductsRepository {
   async update(id, data) {
     const fieldMap = {
       name: 'name', costPrice: 'cost_price',
+      garmentName: 'garment_name', serviceTypeId: 'service_type_id',
       categoryId: 'category_id', stock: 'stock_quantity',
       unit: 'unit',
       isFeatured: 'is_featured', isActive: 'is_active', slug: 'slug',

@@ -509,7 +509,7 @@ export default async function discoveryRoutes(fastify) {
     const catsRes = await query(
       `SELECT id, name, slug, description
        FROM service_categories
-       WHERE name ILIKE $1 AND is_active = true
+       WHERE name ILIKE $1 AND is_active = true AND created_by_vendor_id IS NULL
        ORDER BY name ASC`,
       [likeVal]
     )
@@ -572,7 +572,7 @@ export default async function discoveryRoutes(fastify) {
     const likeVal = `%${q}%`
 
     const [cats, grs, vens] = await Promise.all([
-      query(`SELECT name FROM service_categories WHERE name ILIKE $1 AND is_active = true LIMIT 5`, [likeVal]),
+      query(`SELECT name FROM service_categories WHERE name ILIKE $1 AND is_active = true AND created_by_vendor_id IS NULL LIMIT 5`, [likeVal]),
       query(`SELECT name FROM garment_types WHERE name ILIKE $1 AND is_active = true AND created_by_vendor_id IS NULL LIMIT 5`, [likeVal]),
       query(`SELECT name FROM vendors v WHERE v.name ILIKE $1 AND v.vendor_approved = true AND v.account_enabled = true AND v.marketplace_published = true AND v.deleted_at IS NULL LIMIT 5`, [likeVal])
     ])

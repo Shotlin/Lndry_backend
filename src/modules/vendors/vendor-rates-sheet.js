@@ -352,7 +352,7 @@ export async function importRatesSheet(vendorId, buffer, adminUserId) {
 export async function getDefaultCatalogue() {
   const { rows: categories } = await query(
     `SELECT id, name, COALESCE((default_price * 100)::int, 0) AS price_paise
-     FROM service_categories WHERE is_active = true ORDER BY sort_order, name`
+     FROM service_categories WHERE is_active = true AND created_by_vendor_id IS NULL ORDER BY sort_order, name`
   )
   const { rows: garments } = await query(
     `SELECT id, category_id, name, unit, COALESCE(default_rate_paise, 0) AS rate_paise

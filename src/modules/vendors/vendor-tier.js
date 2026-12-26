@@ -10,6 +10,8 @@ import { query } from '../../config/database.js'
  * listed in the customer app, online orders, normal app payments (including
  * the customer's LNDRY wallet at app checkout). The type NEVER limits any of
  * that — nothing in the marketplace code reads it (a unit test guards this).
+ * One deliberate exception: the admin may switch an express type off, or change its
+ * delivery time, per vendor type (service-speeds, migration 165). Off by default.
  *
  * It only governs POS walk-in transactions:
  *   STANDARD          walk-in POS sales stay the vendor's own (not synced to the

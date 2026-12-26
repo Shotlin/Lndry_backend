@@ -12,6 +12,7 @@ import { cacheDel } from '../../utils/cache.js'
 import { offeringCacheKey } from '../vendor-app-mode/vendor-app-mode.service.js'
 import { setGoogleBusinessForVendor } from './google-business.js'
 import { buildRatesTemplate, importRatesSheet } from './vendor-rates-sheet.js'
+import { describeItem } from '../catalogue-options/catalogue-options.service.js'
 
 // Single source of truth for which onboarding documents block submission —
 // previously duplicated as three separate hardcoded arrays across
@@ -841,7 +842,7 @@ export class VendorsService {
     const { rows } = await query(
       `SELECT id, name, slug, description, image_url, sort_order
        FROM service_categories
-       WHERE is_active = true
+       WHERE is_active = true AND created_by_vendor_id IS NULL
        ORDER BY sort_order ASC, name ASC`
     )
     return rows
@@ -1261,12 +1262,13 @@ export class VendorsService {
     const vs = (await query('SELECT category_id FROM vendor_services WHERE id = $1 AND vendor_id = $2 AND deleted_at IS NULL', [serviceId, vendor.id])).rows[0]
     if (!vs) throw { statusCode: 404, message: 'Vendor service not found' }
 
-    // The same item (name and unit) already in the list, whoever added it, is reused.
+    // The same item (name and unit) this laundry can already see is reused.
     const existing = await query(
       `SELECT id FROM garment_types
         WHERE category_id = $1 AND is_active = true AND LOWER(name) = LOWER($2) AND LOWER(unit) = $3
+          AND (created_by_vendor_id IS NULL OR created_by_vendor_id = $4)
         ORDER BY created_by_vendor_id NULLS FIRST LIMIT 1`,
-      [vs.category_id, name, unit]
+      [vs.category_id, name, unit, vendor.id]
     )
     let gtId = existing.rows[0]?.id
     if (!gtId) {
@@ -1876,13 +1878,14 @@ export class VendorsService {
   /** Items laundries added themselves, newest first, so admins can check them afterwards. */
   async adminListVendorItems() {
     const { rows } = await query(
-      `SELECT gt.id, gt.name, gt.unit, gt.is_active, gt.created_at, gt.images->>0 AS image_url,
+      `SELECT gt.id, COALESCE(gt.garment_name, gt.name) AS name, st.name AS service_name, gt.unit, gt.is_active, gt.created_at, gt.images->>0 AS image_url,
               sc.name AS category_name, v.id AS vendor_id, v.name AS vendor_name,
               (SELECT r.rate_paise FROM vendor_service_rates r JOIN vendor_services s ON s.id = r.vendor_service_id
                 WHERE r.garment_type_id = gt.id AND s.vendor_id = gt.created_by_vendor_id LIMIT 1) AS rate_paise
          FROM garment_types gt
          JOIN vendors v ON v.id = gt.created_by_vendor_id
          LEFT JOIN service_categories sc ON sc.id = gt.category_id
+         LEFT JOIN service_types st ON st.id = gt.service_type_id
         ORDER BY gt.created_at DESC
         LIMIT 500`
     )
@@ -1894,10 +1897,16 @@ export class VendorsService {
     const clean = typeof name === 'string' ? name.replace(/\s+/g, ' ').trim() : undefined
     if (clean !== undefined && (clean.length < 2 || clean.length > 80)) throw { statusCode: 400, message: 'Item name must be 2 to 80 characters' }
     if (clean === undefined && typeof isActive !== 'boolean') throw { statusCode: 400, message: 'Nothing to change' }
+    let fullName = null
+    if (clean !== undefined) {
+      const { rows: [item] } = await query('SELECT category_id, service_type_id FROM garment_types WHERE id = $1 AND created_by_vendor_id IS NOT NULL', [itemId])
+      if (!item) throw { statusCode: 404, message: 'Item not found' }
+      fullName = await describeItem({ garment: clean, serviceTypeId: item.service_type_id, categoryId: item.category_id })
+    }
     const { rows } = await query(
-      `UPDATE garment_types SET name = COALESCE($2, name), is_active = COALESCE($3, is_active), updated_at = NOW()
+      `UPDATE garment_types SET name = COALESCE($2, name), garment_name = COALESCE($4, garment_name), is_active = COALESCE($3, is_active), updated_at = NOW()
         WHERE id = $1 AND created_by_vendor_id IS NOT NULL RETURNING id, name, is_active`,
-      [itemId, clean ?? null, typeof isActive === 'boolean' ? isActive : null]
+      [itemId, fullName, typeof isActive === 'boolean' ? isActive : null, clean ?? null]
     )
     if (!rows[0]) throw { statusCode: 404, message: 'Item not found' }
     emitAudit('vendor_item_updated', { actor_user_id: adminUserId ?? null, actor_role: 'ADMIN', target_type: 'garment_type', target_id: itemId, after: rows[0] })

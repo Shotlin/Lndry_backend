@@ -703,7 +703,7 @@ export class OrdersService {
    * pending, since "no pending reconciliation" is a normal order state.
    */
   async getReconciliation(userId, orderId) {
-    const orderRes = await query(`SELECT id, fee_breakdown FROM orders WHERE id = $1 AND user_id = $2`, [orderId, userId])
+    const orderRes = await query(`SELECT id, vendor_id, fee_breakdown FROM orders WHERE id = $1 AND user_id = $2`, [orderId, userId])
     if (!orderRes.rows[0]) throw { statusCode: 404, message: 'Order not found', code: 'ORDER_NOT_FOUND' }
     const fb = typeof orderRes.rows[0].fee_breakdown === 'string' ? JSON.parse(orderRes.rows[0].fee_breakdown) : (orderRes.rows[0].fee_breakdown || {})
 
@@ -719,7 +719,8 @@ export class OrdersService {
     const withPhotos = await this._attachReconciliationPhotos(reconciliation)
     // Express type on this bill (the laundry's choice, else the one made at checkout), as its own line.
     const billed = applyExpressChoice(fb, reconciliation.express_type)
-    return { ...withPhotos, ...expressSummary(billed) }
+    const lineChanges = await new ServiceSpeedsService().withDeliveryTimes(orderRes.rows[0].vendor_id, withPhotos.line_changes)
+    return { ...withPhotos, line_changes: lineChanges, ...expressSummary(billed) }
   }
 
   /**

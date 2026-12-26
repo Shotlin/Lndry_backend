@@ -775,6 +775,10 @@ export const buildApp = async () => {
   // vendor-private customer details, and spreadsheet imports — migration 150.
   const { default: vendorServiceSpeedsRoutes } = await import('./modules/service-speeds/vendor-service-speeds.routes.js')
   await app.register(vendorServiceSpeedsRoutes, { prefix: '/api/v1/vendor/service-speeds' })
+  // Garment + category + service + unit: a laundry's own items, and the admin's lists behind them.
+  const { vendorItemsRoutes, adminCatalogueOptionsRoutes } = await import('./modules/catalogue-options/catalogue-options.routes.js')
+  await app.register(vendorItemsRoutes, { prefix: '/api/v1/vendor/items' })
+  await app.register(adminCatalogueOptionsRoutes, { prefix: '/api/v1/admin/catalogue-options' })
 
   const { default: vendorPosSettingsRoutes } = await import('./modules/vendor-pos-settings/vendor-pos-settings.routes.js')
   await app.register(vendorPosSettingsRoutes, { prefix: '/api/v1/vendor/pos-settings' })
