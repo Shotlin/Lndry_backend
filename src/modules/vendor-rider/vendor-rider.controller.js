@@ -112,6 +112,23 @@ export class VendorRiderController {
     }
   }
 
+  async createPaymentQr(request, reply) {
+    try {
+      return reply.send(success(await this.service.createPaymentQr(request.user.id, request.params.orderId), 'QR ready'))
+    } catch (err) {
+      return reply.code(err.statusCode || 500).send(error(err.message, err.code || 'INTERNAL_ERROR'))
+    }
+  }
+
+  async getPaymentQrStatus(request, reply) {
+    try {
+      return reply.header('Cache-Control', 'no-store')
+        .send(success(await this.service.getPaymentQrStatus(request.user.id, request.params.orderId), 'Payment status'))
+    } catch (err) {
+      return reply.code(err.statusCode || 500).send(error(err.message, err.code || 'INTERNAL_ERROR'))
+    }
+  }
+
   async collectBalance(request, reply) {
     try {
       const result = await this.service.collectBalance(request.user.id, request.params.orderId)

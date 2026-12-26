@@ -1,3 +1,4 @@
+import { userRateLimit } from '../../middlewares/userRateLimit.js'
 import { VendorRiderController } from './vendor-rider.controller.js'
 import { VendorRiderService } from './vendor-rider.service.js'
 
@@ -18,6 +19,8 @@ import { VendorRiderService } from './vendor-rider.service.js'
  *   POST /jobs/:orderId/pickup-otp/verify   — confirm pickup
  *   POST /jobs/:orderId/start-delivery      — mark "on my way" (OUT_FOR_DELIVERY)
  *   POST /jobs/:orderId/collect-balance     — confirm COD cash balance collected
+ *   POST /jobs/:orderId/payment-qr          — QR for the balance, when the customer cannot pay in the app
+ *   GET  /jobs/:orderId/payment-qr          — has the balance been paid yet (polled while the QR is shown)
  *   POST /jobs/:orderId/delivery-photos     — save optional delivery-proof photo(s)
  *   POST /jobs/:orderId/delivery-otp/verify — confirm delivery
  */
@@ -189,6 +192,25 @@ export default async function vendorRiderRoutes(fastify) {
       params: orderIdParams,
     },
   }, controller.collectBalance.bind(controller))
+
+  fastify.post('/jobs/:orderId/payment-qr', {
+    schema: {
+      tags: ['Vendor Rider'],
+      summary: 'Make (or show again) the QR for the balance of this delivery',
+      security: [{ bearerAuth: [] }],
+      params: orderIdParams,
+    },
+    preHandler: [userRateLimit({ name: 'captain-qr', max: 10, windowSeconds: 60 })],
+  }, controller.createPaymentQr.bind(controller))
+
+  fastify.get('/jobs/:orderId/payment-qr', {
+    schema: {
+      tags: ['Vendor Rider'],
+      summary: 'Has the balance of this delivery been paid',
+      security: [{ bearerAuth: [] }],
+      params: orderIdParams,
+    },
+  }, controller.getPaymentQrStatus.bind(controller))
 
   fastify.post('/jobs/:orderId/delivery-photos', {
     schema: {

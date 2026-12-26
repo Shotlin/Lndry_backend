@@ -7,6 +7,7 @@ import { OrdersRepository } from '../orders/orders.repository.js'
 import { WalletRepository } from '../wallet/wallet.repository.js'
 import { PaymentsRepository } from './payments.repository.js'
 import { failureFromGatewayPayment } from './payment-failure.js'
+import { closeGatewayQr, fetchQrPayments, isQrRef } from './captain-qr.gateway.js'
 
 /**
  * One place that decides what a CONFIRMED payment means, whichever way the
@@ -51,11 +52,14 @@ export class PaymentSettlement {
    * @returns {Promise<{ payment: object, transitioned: boolean, outcome: string }>}
    */
   async settle(payment, info) {
-    const marked = await this.repo.markPaid(payment.id, {
+    const paidInfo = {
       razorpayPaymentId: info.razorpayPaymentId || null,
       signature: info.signature || null,
       method: info.method || null,
-    })
+    }
+    const marked = payment.purpose === 'BALANCE' && payment.orderId
+      ? await this._markBalancePaid(payment, paidInfo)
+      : await this.repo.markPaid(payment.id, paidInfo)
 
     if (marked.duplicate) {
       // The customer paid twice for the same checkout (or the same gateway
@@ -83,6 +87,54 @@ export class PaymentSettlement {
     return { payment: current, transitioned: true, outcome }
   }
 
+  /**
+   * A balance can be paid in several places at once (the app, the wallet, the captain's QR, cash).
+   * The order row is locked so that only the first one counts; a later one is a duplicate, which
+   * settle() gives back. Checking this payment's own state first keeps a replay from refunding it.
+   */
+  async _markBalancePaid(payment, info) {
+    const client = await getClient()
+    try {
+      await client.query('BEGIN')
+      const { rows } = await client.query(`SELECT total_amount FROM orders WHERE id = $1 FOR UPDATE`, [payment.orderId])
+      const { rows: paid } = await client.query(
+        `SELECT COALESCE(SUM(amount) FILTER (WHERE id <> $2 AND status = 'PAID'), 0) AS others,
+                BOOL_OR(id = $2 AND status IN ('PAID', 'REFUNDED')) AS settled
+           FROM payments WHERE order_id = $1`,
+        [payment.orderId, payment.id]
+      )
+      if (rows[0] && !paid[0].settled && paise(paid[0].others) >= paise(rows[0].total_amount)) {
+        await client.query('ROLLBACK')
+        return { transitioned: false, duplicate: true, constraint: 'order_already_paid', payment: null }
+      }
+      const marked = await this.repo.markPaid(payment.id, info, client)
+      await client.query(marked.duplicate ? 'ROLLBACK' : 'COMMIT')
+      return marked
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {})
+      throw err
+    } finally {
+      client.release()
+    }
+  }
+
+  /** The order is paid (or gets a new QR): nobody should be able to pay an old QR any more. */
+  async closeOpenQrs(orderId) {
+    try {
+      const { rows } = await query(
+        `UPDATE payments SET status = 'EXPIRED', updated_at = NOW()
+          WHERE order_id = $1 AND status = 'PENDING' AND razorpay_order_id ~ '^(qr|plink)_' RETURNING razorpay_order_id`,
+        [orderId]
+      )
+      if (rows.length === 0) return
+      const rzp = await getRazorpay()
+      for (const { razorpay_order_id: ref } of rows) await closeGatewayQr(rzp.client, ref)
+    } catch (err) {
+      // Not closed at the gateway: a payment on it is still noticed by the poll, and given back.
+      logger.warn({ err: err?.error?.description || err?.message, orderId }, 'Closing a captain QR failed')
+    }
+  }
+
   _needsSideEffects(payment) {
     return payment.purpose === 'ADVANCE' ? !payment.orderId && !!payment.orderDraftId : false
   }
@@ -103,6 +155,7 @@ export class PaymentSettlement {
         await emitLifecycleEvent('BALANCE_PAID', { orderId: payment.orderId, dedupe: key, extra })
         await emitLifecycleEvent('VENDOR_PAYMENT_UPDATE', { orderId: payment.orderId, dedupe: key, extra })
         await emitLifecycleEvent('CAPTAIN_PAYMENT_COMPLETED', { orderId: payment.orderId, dedupe: key, extra })
+        await this.closeOpenQrs(payment.orderId)
         return 'BALANCE_APPLIED'
       }
       if (payment.purpose === 'FULL' && payment.orderId) {
@@ -291,7 +344,7 @@ export class PaymentSettlement {
       )
       await this.notifyCustomer(payment.userId, {
         title: 'Duplicate payment refunded',
-        body: `You were charged twice for the same booking. ₹${payment.amount} is being refunded.`,
+        body: `You paid twice for the same order. ₹${payment.amount} is being refunded.`,
         data: { type: 'PAYMENT_REFUNDED', paymentId: payment.id },
       })
     } catch (err) {
@@ -327,8 +380,12 @@ export class PaymentSettlement {
 
     let items
     try {
-      const res = await rzp.client.orders.fetchPayments(payment.razorpayOrderId)
-      items = Array.isArray(res?.items) ? res.items : []
+      if (isQrRef(payment.razorpayOrderId)) {
+        items = await fetchQrPayments(rzp.client, payment.razorpayOrderId)
+      } else {
+        const res = await rzp.client.orders.fetchPayments(payment.razorpayOrderId)
+        items = Array.isArray(res?.items) ? res.items : []
+      }
     } catch (err) {
       logger.warn({ err: err?.error?.description || err?.message, paymentId: payment.id }, 'Could not read payment status from the gateway')
       return { state: 'UNKNOWN', payment }
@@ -348,6 +405,11 @@ export class PaymentSettlement {
           logger.warn({ err: err?.error?.description || err?.message, gatewayPaymentId: authorized.id }, 'Capturing an authorized payment failed')
         }
       }
+    }
+
+    if (captured && isQrRef(payment.razorpayOrderId) && Number(captured.amount) !== paise(payment.amount)) {
+      logger.error({ paymentId: payment.id, gatewayPaymentId: captured.id, amount: captured.amount }, 'CAPTAIN QR PAID WITH ANOTHER AMOUNT — needs manual attention')
+      return { state: 'UNKNOWN', payment }
     }
 
     if (captured) {
@@ -387,7 +449,9 @@ export class PaymentSettlement {
       return 'EXTENDED'
     }
     // 'UNKNOWN' (gateway unreachable) must not cancel anything — try again next tick.
-    if (check.state === 'UNKNOWN' && payment.razorpayOrderId && !payment.razorpayOrderId.startsWith('order_mock_')) return 'SKIPPED'
+    // (A balance stops waiting after a day: its order does not depend on this one attempt.)
+    const givenUp = payment.purpose === 'BALANCE' && age > 24 * 60 * 60 * 1000
+    if (check.state === 'UNKNOWN' && !givenUp && payment.razorpayOrderId && !payment.razorpayOrderId.startsWith('order_mock_')) return 'SKIPPED'
 
     const { rows } = await query(
       `UPDATE payments SET status = 'EXPIRED', updated_at = NOW() WHERE id = $1 AND status = 'PENDING' RETURNING id`,

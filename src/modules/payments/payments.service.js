@@ -323,6 +323,8 @@ export class PaymentsService {
           return { success: false, message: 'Advance payment already completed' }
         }
       } else {
+        // The same lock every other way of paying a balance takes (PaymentSettlement._markBalancePaid).
+        await client.query(`SELECT id FROM orders WHERE id = $1 FOR UPDATE`, [orderId])
         const paidRes = await client.query(
           `SELECT COALESCE(SUM(amount), 0) AS paid FROM payments WHERE order_id = $1 AND status = 'PAID'`,
           [orderId]
@@ -622,6 +624,16 @@ export class PaymentsService {
         // closed before it could call the verify endpoint.
         const { WalletService } = await import('../wallet/wallet.service.js')
         await new WalletService(this.walletRepo).settleTopUp(rzpOrderId, entity?.id)
+        return
+      }
+
+      // The captain's QR. Its payments belong to a gateway order we never made, so they are found
+      // by the QR itself; checkGateway reads the real amount and settles.
+      case 'qr_code.credited':
+      case 'payment_link.paid': {
+        const ref = payload.qr_code?.entity?.id || payload.payment_link?.entity?.id
+        const payment = ref ? await this.repo.findByRazorpayOrderId(ref) : null
+        if (payment) await this.settlement.checkGateway(payment, { source: `webhook:${event}` })
         return
       }
 

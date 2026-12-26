@@ -3,7 +3,12 @@ import crypto from 'node:crypto'
 
 // ── Module mocks (no DB / Redis / gateway) ────────────────────────────────
 const dbQuery = vi.fn(async () => ({ rows: [] }))
-vi.mock('../../../src/config/database.js', () => ({ query: (...a) => dbQuery(...a), getClient: vi.fn() }))
+// The locked balance check: an order of ₹100 with nothing else paid on it.
+const txClient = {
+  query: vi.fn(async (sql) => ({ rows: /FROM orders/.test(sql) ? [{ total_amount: '100' }] : /FROM payments/.test(sql) ? [{ others: '0', settled: false }] : [] })),
+  release: vi.fn(),
+}
+vi.mock('../../../src/config/database.js', () => ({ query: (...a) => dbQuery(...a), getClient: async () => txClient }))
 vi.mock('../../../src/config/logger.js', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }))

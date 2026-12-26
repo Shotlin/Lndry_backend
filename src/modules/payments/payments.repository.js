@@ -173,9 +173,10 @@ export class PaymentsRepository {
    * the database refuses a second PAID advance for the same draft (the
    * customer paid twice) or a Razorpay payment id that is already recorded.
    */
-  async markPaid(id, { razorpayPaymentId = null, signature = null, method = null } = {}) {
+  async markPaid(id, { razorpayPaymentId = null, signature = null, method = null } = {}, client = null) {
+    const exec = client ? (text, params) => client.query(text, params) : query
     try {
-      const { rows } = await query(
+      const { rows } = await exec(
         `UPDATE payments
             SET status = 'PAID',
                 razorpay_payment_id = COALESCE($2, razorpay_payment_id),
@@ -212,6 +213,22 @@ export class PaymentsRepository {
       [id, code || null, message || null, source || null, terminal]
     )
     return rows[0] ? this._format(rows[0]) : null
+  }
+
+  /** The newest captain QR of an order (ids `qr_…` / `plink_…`), in any state. */
+  async findLatestQr(orderId) {
+    const { rows } = await query(
+      `SELECT ${PAYMENT_COLUMNS} FROM payments
+        WHERE order_id = $1 AND razorpay_order_id ~ '^(qr|plink)_' ORDER BY created_at DESC LIMIT 1`,
+      [orderId]
+    )
+    return rows[0] ? this._format(rows[0]) : null
+  }
+
+  /** ...only when it can still be paid for at least two more minutes. */
+  async findOpenQr(orderId) {
+    const qr = await this.findLatestQr(orderId)
+    return qr?.status === 'PENDING' && new Date(qr.expiresAt).getTime() > Date.now() + 2 * 60 * 1000 ? qr : null
   }
 
   async findByRazorpayPaymentId(razorpayPaymentId) {

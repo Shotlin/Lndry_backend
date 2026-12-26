@@ -6,6 +6,7 @@ import { computeRecalculatedTotals, applyRecalculatedTotals } from '../../utils/
 import { NotificationsRepository } from '../notifications/notifications.repository.js'
 import { NotificationsService } from '../notifications/notifications.service.js'
 import { getOrderBalanceDuePaise } from '../../utils/order-balance.js'
+import { CaptainQrService, isCaptainQrEnabled } from '../payments/captain-qr.service.js'
 import { orderQueue } from '../../config/bullmq.js'
 
 /**
@@ -164,9 +165,12 @@ export class VendorRiderService {
       lines.push({ id: ASSISTED_PICKUP_LINE_ID, garment_name: ASSISTED_PICKUP_LINE_NAME, unit: 'piece', quantity: 1 })
     }
 
+    const job = this._mapJobRow(row)
     return {
-      ...this._mapJobRow(row),
+      ...job,
       lines,
+      // The captain may show a QR when the customer cannot pay in the app (admin's switch).
+      payment_qr_enabled: row.assignment_type === 'DELIVERY' && job.balance_due_paise > 0 && (await isCaptainQrEnabled()),
     }
   }
 
@@ -607,24 +611,37 @@ export class VendorRiderService {
       throw { statusCode: 400, message: 'This order\'s balance is settled online, not by the rider', code: 'NOT_COD' }
     }
 
-    const paidRes = await query(
-      `SELECT COALESCE(SUM(amount), 0) AS amount_paid FROM payments WHERE order_id = $1 AND status = 'PAID'`,
-      [orderId]
-    )
-    const alreadyPaidPaise = Math.round(Number(paidRes.rows[0].amount_paid) * 100)
-    const totalPaise = Math.round(Number(order.total_amount) * 100)
-    const balancePaise = Math.max(0, totalPaise - alreadyPaidPaise)
-
+    // Under the order's lock, like every other way of paying a balance: cash and an online payment
+    // arriving together must not both count.
+    const client = await getClient()
+    let balancePaise
+    try {
+      await client.query('BEGIN')
+      await client.query(`SELECT id FROM orders WHERE id = $1 FOR UPDATE`, [orderId])
+      const paidRes = await client.query(
+        `SELECT COALESCE(SUM(amount), 0) AS amount_paid FROM payments WHERE order_id = $1 AND status = 'PAID'`,
+        [orderId]
+      )
+      balancePaise = Math.max(0, Math.round(Number(order.total_amount) * 100) - Math.round(Number(paidRes.rows[0].amount_paid) * 100))
+      if (balancePaise > 0) {
+        await client.query(
+          `INSERT INTO payments (order_id, user_id, amount, currency, status, method, purpose)
+           VALUES ($1, $2, $3, 'INR', 'PAID', 'CASH', 'BALANCE')`,
+          [orderId, order.user_id, balancePaise / 100]
+        )
+        await client.query(`UPDATE orders SET payment_status = 'PAID', updated_at = NOW() WHERE id = $1`, [orderId])
+      }
+      await client.query('COMMIT')
+    } catch (err) {
+      await client.query('ROLLBACK')
+      throw err
+    } finally {
+      client.release()
+    }
     if (balancePaise === 0) {
       return { orderId, balance_collected_paise: 0, message: 'No balance due' }
     }
-
-    await query(
-      `INSERT INTO payments (order_id, user_id, amount, currency, status, method, purpose)
-       VALUES ($1, $2, $3, 'INR', 'PAID', 'CASH', 'BALANCE')`,
-      [orderId, order.user_id, balancePaise / 100]
-    )
-    await query(`UPDATE orders SET payment_status = 'PAID', updated_at = NOW() WHERE id = $1`, [orderId])
+    await new CaptainQrService().settlement.closeOpenQrs(orderId)
 
     {
       const extra = { amountPaise: balancePaise }
@@ -634,6 +651,28 @@ export class VendorRiderService {
     }
 
     return { orderId, balance_collected_paise: balancePaise }
+  }
+
+  /** Only the captain who is delivering this order right now. */
+  async _assertDelivering(userId, orderId) {
+    const rider = await this._resolveRider(userId)
+    if (!rider) throw { statusCode: 403, message: 'Not an active rider', code: 'NOT_RIDER' }
+    const { rows } = await query(
+      `SELECT 1 FROM order_assignments
+        WHERE order_id = $1 AND employee_id = $2 AND assignment_type = 'DELIVERY' AND status IN ('ASSIGNED', 'IN_TRANSIT') LIMIT 1`,
+      [orderId, userId]
+    )
+    if (rows.length === 0) throw { statusCode: 403, message: 'You are not assigned to this job', code: 'NOT_ASSIGNED' }
+  }
+
+  async createPaymentQr(userId, orderId) {
+    await this._assertDelivering(userId, orderId)
+    return new CaptainQrService().createOrReuse(orderId, userId)
+  }
+
+  async getPaymentQrStatus(userId, orderId) {
+    await this._assertDelivering(userId, orderId)
+    return new CaptainQrService().status(orderId)
   }
 
   async verifyPickupOtp(userId, orderId, otp) {
