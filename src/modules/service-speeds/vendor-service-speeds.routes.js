@@ -4,7 +4,7 @@ import { ServiceSpeedsService } from './service-speeds.service.js'
 
 const idParams = { type: 'object', required: ['id'], properties: { id: { type: 'string', format: 'uuid' } } }
 
-/** A laundry's own switches and percentages. Prefix: /api/v1/vendor/service-speeds */
+/** A laundry's own on/off switches; price and times come from the admin. Prefix: /api/v1/vendor/service-speeds */
 export default async function vendorServiceSpeedsRoutes(fastify) {
   const service = new ServiceSpeedsService()
 

@@ -234,6 +234,14 @@ describe.skipIf(!dbUp)('garment, category, service and unit (real database)', ()
     expect(frock.service_name).toBe(`Starch ${stamp}`)
     const renamed = await call('PATCH', `/vendors/admin/vendor-items/${frock.id}`, admin, { name: `Gown ${stamp}` })
     expect(renamed.body.data.name).toBe(`Gown ${stamp} (Starch ${stamp})`)
+
+    // The photo can be corrected, or taken away; only pictures from our own server are taken.
+    const photo = 'https://res.cloudinary.com/demo/slipper.jpg'
+    const item = `/vendors/admin/vendor-items/${frock.id}`
+    expect((await call('PATCH', item, admin, { image_url: photo })).body.data).toMatchObject({ image_url: photo, name: `Gown ${stamp} (Starch ${stamp})` })
+    expect((await call('PATCH', item, admin, { image_url: 'https://evil.test/x.jpg' })).status).toBe(400)
+    expect((await call('PATCH', item, admin, { is_active: true })).body.data.image_url).toBe(photo)
+    expect((await call('PATCH', item, admin, { image_url: null })).body.data.image_url).toBeNull()
   })
 
   it('leaves the live catalogue names alone', async () => {

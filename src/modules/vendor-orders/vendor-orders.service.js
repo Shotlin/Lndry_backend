@@ -737,10 +737,9 @@ export class VendorOrdersService {
       const linesRes = await client.query(
         `SELECT ol.id, ol.garment_type_id, ol.name, ol.unit, ol.rate_paise, ol.estimated_quantity,
                 ol.confirmed_quantity, ol.total_paise, ol.measured_quantity,
-                COALESCE(gt.images->>0, sc.image_url) AS image_url
+                gt.images->>0 AS image_url
            FROM order_lines ol
            LEFT JOIN garment_types gt ON gt.id = ol.garment_type_id
-           LEFT JOIN service_categories sc ON sc.id = gt.category_id
           WHERE ol.order_id = $1
           ORDER BY ol.created_at, ol.id`,
         [orderId]
@@ -785,11 +784,10 @@ export class VendorOrdersService {
       if (requestedGarmentTypeIds.length > 0 || requestedNewLinesArr.length > 0) {
         const ratesRes = await client.query(
           `SELECT vsr.rate_paise, gt.id AS garment_type_id, gt.name, gt.unit,
-                  COALESCE(gt.images->>0, sc.image_url) AS image_url
+                  gt.images->>0 AS image_url
            FROM vendor_service_rates vsr
            JOIN vendor_services vs ON vsr.vendor_service_id = vs.id
            JOIN garment_types gt ON vsr.garment_type_id = gt.id
-           LEFT JOIN service_categories sc ON sc.id = gt.category_id
            WHERE vs.vendor_id = $1 AND vsr.garment_type_id = ANY($2::uuid[])
              AND vsr.is_active = true AND vs.deleted_at IS NULL AND vs.approval_status = 'APPROVED' AND gt.is_active = true`,
           [vendor.vendorId, requestedGarmentTypeIds]

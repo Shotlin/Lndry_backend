@@ -1891,11 +1891,14 @@ export class VendorsService {
     return rows
   }
 
-  /** Rename an item a laundry added, or take it out of use everywhere. */
-  async adminUpdateVendorItem(itemId, { name, is_active: isActive } = {}, adminUserId) {
+  /** Rename an item a laundry added, change its photo (null removes it), or take it out of use everywhere. */
+  async adminUpdateVendorItem(itemId, { name, is_active: isActive, image_url: imageUrl } = {}, adminUserId) {
     const clean = typeof name === 'string' ? name.replace(/\s+/g, ' ').trim() : undefined
     if (clean !== undefined && (clean.length < 2 || clean.length > 80)) throw { statusCode: 400, message: 'Item name must be 2 to 80 characters' }
-    if (clean === undefined && typeof isActive !== 'boolean') throw { statusCode: 400, message: 'Nothing to change' }
+    if (imageUrl && (typeof imageUrl !== 'string' || imageUrl.length > 500 || !(imageUrl.startsWith(`${env.MEDIA_PUBLIC_URL.replace(/\/$/, '')}/`) || imageUrl.startsWith('https://res.cloudinary.com/')))) {
+      throw { statusCode: 400, message: 'Upload the photo again' }
+    }
+    if (clean === undefined && typeof isActive !== 'boolean' && imageUrl === undefined) throw { statusCode: 400, message: 'Nothing to change' }
     let fullName = null
     if (clean !== undefined) {
       const { rows: [item] } = await query('SELECT category_id, service_type_id FROM garment_types WHERE id = $1 AND created_by_vendor_id IS NOT NULL', [itemId])
@@ -1903,9 +1906,10 @@ export class VendorsService {
       fullName = await describeItem({ garment: clean, serviceTypeId: item.service_type_id, categoryId: item.category_id })
     }
     const { rows } = await query(
-      `UPDATE garment_types SET name = COALESCE($2, name), garment_name = COALESCE($4, garment_name), is_active = COALESCE($3, is_active), updated_at = NOW()
-        WHERE id = $1 AND created_by_vendor_id IS NOT NULL RETURNING id, name, is_active`,
-      [itemId, fullName, typeof isActive === 'boolean' ? isActive : null, clean ?? null]
+      `UPDATE garment_types SET name = COALESCE($2, name), garment_name = COALESCE($4, garment_name), is_active = COALESCE($3, is_active), images = COALESCE($5::jsonb, images), updated_at = NOW()
+        WHERE id = $1 AND created_by_vendor_id IS NOT NULL RETURNING id, name, is_active, images->>0 AS image_url`,
+      [itemId, fullName, typeof isActive === 'boolean' ? isActive : null, clean ?? null,
+        imageUrl === undefined ? null : JSON.stringify(imageUrl ? [imageUrl] : [])]
     )
     if (!rows[0]) throw { statusCode: 404, message: 'Item not found' }
     emitAudit('vendor_item_updated', { actor_user_id: adminUserId ?? null, actor_role: 'ADMIN', target_type: 'garment_type', target_id: itemId, after: rows[0] })

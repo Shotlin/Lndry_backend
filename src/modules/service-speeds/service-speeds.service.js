@@ -1,12 +1,14 @@
 import { query, getClient } from '../../config/database.js'
+import { emit as emitAudit } from '../../utils/audit-log.js'
 import { VENDOR_TYPES } from '../vendors/vendor-tier.js'
 
 /**
  * Service speeds (Regular, Premium Express, …).
  *
- * The admin creates them. Each laundry may switch a non-default speed off or
- * charge its own percentage. The admin can also switch a speed off, or give it other delivery
- * times, for one vendor type (`vendorTypeRules`). Everything that shows or bills a speed — the
+ * The admin creates them, for every laundry or for one only (`vendor_id`), and sets price and
+ * delivery times: per service, per vendor type (`vendorTypeRules`) and per vendor
+ * (`saveForVendor`), the closest one winning. A laundry itself only switches a service it was
+ * given on or off. Everything that shows or bills a speed — the
  * admin dashboard, the vendor app, the customer app and re-evaluation — reads
  * it from here, so a newly added speed appears everywhere without an app change.
  *
@@ -41,20 +43,25 @@ const toDto = (r) => ({
 
 const toAdminDto = (r) => ({ ...toDto(r), vendorTypeRules: r.vendor_type_rules || {} })
 
-/** Rows joined with `vendor_type`: the admin's times for that type laid over the speed's own. */
-function withTypeTimes(r) {
-  const rule = r.vendor_type_rules?.[r.vendor_type]
-  if (!rule) return r
-  // A range is replaced as a whole: "6 hours" must not keep the lower end of "8–24 hours".
-  return {
-    ...r,
-    ...(rule.turnaroundHours ? { turnaround_hours: rule.turnaroundHours, turnaround_min_hours: rule.turnaroundMinHours ?? null } : {}),
-    ...(rule.shoeTurnaroundHours ? { shoe_turnaround_hours: rule.shoeTurnaroundHours, shoe_turnaround_min_hours: rule.shoeTurnaroundMinHours ?? null } : {}),
-  }
+/** A range is replaced as a whole: "6 hours" must not keep the lower end of "8–24 hours". */
+const layTimes = (r, { max, min, shoeMax, shoeMin }) => ({
+  ...r,
+  ...(max ? { turnaround_hours: max, turnaround_min_hours: min ?? null } : {}),
+  ...(shoeMax ? { shoe_turnaround_hours: shoeMax, shoe_turnaround_min_hours: shoeMin ?? null } : {}),
+})
+
+/** Rows joined with `vendor_type` and the vendor's own `v_*` times: service, then type, then vendor. */
+function withOwnTimes(r) {
+  const rule = r.vendor_type_rules?.[r.vendor_type] || {}
+  const typed = layTimes(r, { max: rule.turnaroundHours, min: rule.turnaroundMinHours, shoeMax: rule.shoeTurnaroundHours, shoeMin: rule.shoeTurnaroundMinHours })
+  return layTimes(typed, { max: r.v_hours, min: r.v_min_hours, shoeMax: r.v_shoe_hours, shoeMin: r.v_shoe_min_hours })
 }
 
-/** The normal speed is always available, whatever the rules say. */
-const offeredToType = (r) => r.is_default || r.vendor_type_rules?.[r.vendor_type]?.enabled !== false
+const OWN_TIMES = `v.turnaround_hours AS v_hours, v.turnaround_min_hours AS v_min_hours,
+              v.shoe_turnaround_hours AS v_shoe_hours, v.shoe_turnaround_min_hours AS v_shoe_min_hours`
+
+/** Is this vendor given the service? The normal one always; the admin's choice for the vendor beats its type's. */
+const givenToVendor = (r) => r.is_default || (r.vendor_given ?? r.vendor_type_rules?.[r.vendor_type]?.enabled !== false)
 
 const SHOES = /\b(shoes?|sneakers?|boots?|sandals?|slippers?|loafers?|heels?)\b/i
 
@@ -77,6 +84,8 @@ const FIELDS = {
 
 const isHours = (v) => Number.isInteger(v) && v > 0 && v <= 720
 
+const TIME_PAIRS = [['turnaroundMinHours', 'turnaroundHours'], ['shoeTurnaroundMinHours', 'shoeTurnaroundHours']]
+
 function validateTypeRules(rules) {
   if (!rules || typeof rules !== 'object' || Array.isArray(rules)) throw fail('Vendor type settings are not valid')
   const out = {}
@@ -85,7 +94,7 @@ function validateTypeRules(rules) {
     const clean = {}
     if (rule?.enabled === false) clean.enabled = false
     else if (rule?.enabled !== undefined && rule.enabled !== true) throw fail('enabled must be true or false')
-    for (const [min, max] of [['turnaroundMinHours', 'turnaroundHours'], ['shoeTurnaroundMinHours', 'shoeTurnaroundHours']]) {
+    for (const [min, max] of TIME_PAIRS) {
       for (const key of [min, max]) {
         if (rule?.[key] == null) continue
         if (!isHours(rule[key])) throw fail('Delivery time must be 1 to 720 hours')
@@ -131,15 +140,22 @@ function validate(body, { partial }) {
   return out
 }
 
+/** A lower end needs an upper end that is not less. */
+function checkRanges(row) {
+  for (const [min, max] of [['turnaround_min_hours', 'turnaround_hours'], ['shoe_turnaround_min_hours', 'shoe_turnaround_hours']]) {
+    if (row[min] && !(row[max] >= row[min])) throw fail('Delivery time needs a "to" that is not less than its "from"')
+  }
+}
+
 const asConflict = (err) => {
   if (err.code === '23505') return fail('A service with this name already exists', 'SPEED_EXISTS', 409)
   return err
 }
 
 export class ServiceSpeedsService {
-  /** Admin: every speed, including switched-off ones. */
+  /** Admin: every shared speed, including switched-off ones. One vendor's own are on that vendor's page. */
   async listAll() {
-    const { rows } = await query(`SELECT * FROM service_speeds ORDER BY is_default DESC, sort_order, created_at`)
+    const { rows } = await query(`SELECT * FROM service_speeds WHERE vendor_id IS NULL ORDER BY is_default DESC, sort_order, created_at`)
     return rows.map(toAdminDto)
   }
 
@@ -182,40 +198,177 @@ export class ServiceSpeedsService {
     return this.update(id, { isActive: false })
   }
 
-  /**
-   * Vendor settings screen: active express types with this laundry's own choice.
-   * A laundry with no choice yet follows the admin's "express pickup available" switch.
-   */
-  async listForVendorSettings(vendorId, client = null) {
+  /** Every active service that could apply to a vendor, given to it or not, with its own choices laid over. */
+  async _rowsForVendor(vendorId, client = null) {
     const run = client ? client.query.bind(client) : query
     const { rows } = await run(
-      `SELECT s.*, v.enabled AS vendor_enabled, v.fee_paise AS vendor_fee,
-              v.fee_type AS vendor_fee_type, v.surcharge_bps AS vendor_bps,
+      `SELECT s.*, v.enabled AS vendor_enabled, v.given AS vendor_given, v.fee_paise AS vendor_fee,
+              v.fee_type AS vendor_fee_type, v.surcharge_bps AS vendor_bps, ${OWN_TIMES},
               ven.vendor_type, COALESCE(ven.express_pickup_available, false) AS vendor_default_on
          FROM service_speeds s
          LEFT JOIN vendor_service_speeds v ON v.speed_id = s.id AND v.vendor_id = $1
          LEFT JOIN vendors ven ON ven.id = $1
-        WHERE s.is_active
+        WHERE s.is_active AND (s.vendor_id IS NULL OR s.vendor_id = $1)
         ORDER BY s.is_default DESC, s.sort_order, s.created_at`,
       [vendorId]
     )
-    return rows.filter(offeredToType).map(withTypeTimes).map((r) => {
-      const own = r.is_default ? null : r.vendor_fee_type
-      return {
-        ...toDto({
-          ...r,
-          fee_type: r.is_default ? 'FLAT' : (own ?? r.fee_type),
-          fee_paise: r.is_default ? 0 : own === 'FLAT' ? r.vendor_fee : r.fee_paise,
-          surcharge_bps: own === 'PERCENT' ? r.vendor_bps : r.surcharge_bps,
-        }),
-        defaultFeeType: r.fee_type || 'FLAT',
-        defaultFeePaise: r.fee_paise,
-        defaultPercentBps: r.surcharge_bps,
-        customFeeType: own,
-        customFeePaise: own === 'FLAT' ? r.vendor_fee : null,
-        enabled: r.is_default ? true : (r.vendor_enabled ?? r.vendor_default_on),
+    return rows
+  }
+
+  _toVendorDto(row) {
+    const r = withOwnTimes(row)
+    const own = r.is_default ? null : r.vendor_fee_type
+    return {
+      ...toDto({
+        ...r,
+        fee_type: r.is_default ? 'FLAT' : (own ?? r.fee_type),
+        fee_paise: r.is_default ? 0 : own === 'FLAT' ? r.vendor_fee : r.fee_paise,
+        surcharge_bps: own === 'PERCENT' ? r.vendor_bps : r.surcharge_bps,
+      }),
+      defaultFeeType: r.fee_type || 'FLAT',
+      defaultFeePaise: r.fee_paise,
+      defaultPercentBps: r.surcharge_bps,
+      customFeeType: own,
+      customFeePaise: own === 'FLAT' ? r.vendor_fee : null,
+      enabled: r.is_default ? true : (r.vendor_enabled ?? r.vendor_default_on),
+    }
+  }
+
+  /**
+   * Vendor settings screen: the services this laundry was given, with its own on/off choice.
+   * A laundry with no choice yet follows the admin's "express pickup available" switch.
+   */
+  async listForVendorSettings(vendorId, client = null) {
+    const rows = await this._rowsForVendor(vendorId, client)
+    return rows.filter(givenToVendor).map((r) => this._toVendorDto(r))
+  }
+
+  /** Admin, one vendor's page: every service, given or not, and what is set for this vendor only. */
+  async listForAdminVendor(vendorId) {
+    await this._requireVendor(vendorId)
+    const rows = await this._rowsForVendor(vendorId)
+    return rows.map((r) => ({
+      ...this._toVendorDto(r),
+      given: givenToVendor(r),
+      onlyThisVendor: r.vendor_id !== null,
+      ownTimes: { turnaroundHours: r.v_hours, turnaroundMinHours: r.v_min_hours, shoeTurnaroundHours: r.v_shoe_hours, shoeTurnaroundMinHours: r.v_shoe_min_hours },
+      standardTimes: (({ turnaroundHours, turnaroundMinHours, shoeTurnaroundHours, shoeTurnaroundMinHours }) =>
+        ({ turnaroundHours, turnaroundMinHours, shoeTurnaroundHours, shoeTurnaroundMinHours }))(
+        toDto(withOwnTimes({ ...r, v_hours: null, v_shoe_hours: null }))),
+    }))
+  }
+
+  async _requireVendor(vendorId) {
+    const { rows } = await query(`SELECT 1 FROM vendors WHERE id = $1 AND deleted_at IS NULL`, [vendorId])
+    if (!rows[0]) throw fail('Vendor not found', 'VENDOR_NOT_FOUND', 404)
+  }
+
+  /** Admin: a new service only this vendor has. It is on straight away. */
+  async createForVendor(vendorId, body, adminUserId = null) {
+    await this._requireVendor(vendorId)
+    const data = validate({ ...body, vendorTypeRules: undefined, isActive: undefined }, { partial: false })
+    checkRanges(data)
+    const cols = [...Object.keys(data), 'vendor_id']
+    const client = await getClient()
+    let id
+    try {
+      await client.query('BEGIN')
+      const taken = await client.query(`SELECT 1 FROM service_speeds WHERE is_active AND vendor_id IS NULL AND lower(name) = lower($1)`, [data.name])
+      if (taken.rows[0]) throw fail('A shared service already has this name. Change that one for this vendor, or use another name.', 'SPEED_EXISTS', 409)
+      const { rows } = await client.query(
+        `INSERT INTO service_speeds (${cols.join(', ')}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(', ')}) RETURNING id`,
+        [...Object.values(data), vendorId])
+      id = rows[0].id
+      await client.query(`INSERT INTO vendor_service_speeds (vendor_id, speed_id, enabled, given) VALUES ($1, $2, true, true)`, [vendorId, id])
+      await client.query('COMMIT')
+    } catch (err) {
+      await client.query('ROLLBACK')
+      throw asConflict(err)
+    } finally {
+      client.release()
+    }
+    return this._savedForVendor(vendorId, id, adminUserId)
+  }
+
+  /**
+   * Admin: this vendor's own terms for one service. Everything is optional.
+   *   given        may the vendor offer it (turning it on also switches it on for customers)
+   *   enabled      the vendor's own on/off switch
+   *   feeType + feePaise | percentBps, or feeType null for the standard price
+   *   four times   a time and its lower end go together; null for the standard time
+   * A service only this vendor has can also be renamed, and removed with `given: false`.
+   */
+  async saveForVendor(vendorId, speedId, body, adminUserId = null) {
+    await this._requireVendor(vendorId)
+    const { given, enabled, feeType, feePaise, percentBps, name, description } = body || {}
+    for (const [key, value] of Object.entries({ given, enabled })) {
+      if (value !== undefined && typeof value !== 'boolean') throw fail(`${key} must be true or false`)
+    }
+    const set = {}
+    if (feeType === null) Object.assign(set, { fee_type: null, fee_paise: null, surcharge_bps: null })
+    else if (feeType === 'FLAT') {
+      if (!isFee(feePaise)) throw fail('Fee must be between ₹0 and ₹100000')
+      Object.assign(set, { fee_type: 'FLAT', fee_paise: feePaise, surcharge_bps: null })
+    } else if (feeType === 'PERCENT') {
+      if (!isPercent(percentBps)) throw fail('Percentage must be between 0% and 500%')
+      Object.assign(set, { fee_type: 'PERCENT', fee_paise: null, surcharge_bps: percentBps })
+    } else if (feeType !== undefined || feePaise !== undefined || percentBps !== undefined) {
+      throw fail('Fee type must be FLAT or PERCENT')
+    }
+    for (const [min, max] of TIME_PAIRS) {
+      if (body?.[max] === undefined && body?.[min] === undefined) continue
+      for (const key of [min, max]) {
+        const value = body[key] ?? null
+        if (value !== null && !isHours(value)) throw fail('Delivery time must be 1 to 720 hours')
+        set[FIELDS[key]] = value
       }
-    })
+    }
+    checkRanges(set)
+    if (given !== undefined) {
+      set.given = given
+      if (given && enabled === undefined) set.enabled = true
+    }
+    if (enabled !== undefined) set.enabled = enabled
+    const rename = name !== undefined || description !== undefined ? validate({ name, description }, { partial: true }) : {}
+    if (Object.keys(set).length === 0 && Object.keys(rename).length === 0) throw fail('Nothing to change')
+
+    const client = await getClient()
+    try {
+      await client.query('BEGIN')
+      const { rows: [speed] } = await client.query(
+        `SELECT is_default, vendor_id FROM service_speeds WHERE id = $1 AND is_active AND (vendor_id IS NULL OR vendor_id = $2) FOR UPDATE`, [speedId, vendorId])
+      if (!speed) throw fail('Service not found', 'SPEED_NOT_FOUND', 404)
+      if (speed.is_default && (set.fee_type || given === false || enabled === false)) {
+        throw fail('The normal service is always available and free', 'DEFAULT_SPEED_LOCKED')
+      }
+      if (Object.keys(rename).length > 0) {
+        if (!speed.vendor_id) throw fail('This service is shared. Rename it under Express Types.', 'SPEED_SHARED')
+        const cols = Object.keys(rename)
+        await client.query(`UPDATE service_speeds SET ${cols.map((c, i) => `${c} = $${i + 2}`).join(', ')}, updated_at = NOW() WHERE id = $1`, [speedId, ...Object.values(rename)])
+      }
+      if (Object.keys(set).length > 0) {
+        await client.query(
+          `INSERT INTO vendor_service_speeds (vendor_id, speed_id, enabled)
+           VALUES ($1, $2, COALESCE((SELECT express_pickup_available FROM vendors WHERE id = $1), false)) ON CONFLICT DO NOTHING`, [vendorId, speedId])
+        const cols = Object.keys(set)
+        await client.query(
+          `UPDATE vendor_service_speeds SET ${cols.map((c, i) => `${c} = $${i + 3}`).join(', ')}, updated_at = NOW() WHERE vendor_id = $1 AND speed_id = $2`,
+          [vendorId, speedId, ...Object.values(set)])
+      }
+      await client.query('COMMIT')
+    } catch (err) {
+      await client.query('ROLLBACK')
+      throw asConflict(err)
+    } finally {
+      client.release()
+    }
+    return this._savedForVendor(vendorId, speedId, adminUserId)
+  }
+
+  async _savedForVendor(vendorId, speedId, adminUserId) {
+    const speed = (await this.listForAdminVendor(vendorId)).find((s) => s.id === speedId)
+    emitAudit('vendor_service_speed_saved', { actor_user_id: adminUserId, actor_role: 'ADMIN', target_type: 'vendor', target_id: vendorId, after: speed })
+    return speed
   }
 
   /** What a laundry actually offers, at its own prices. Used for billing and by customers. */
@@ -234,10 +387,12 @@ export class ServiceSpeedsService {
     const ids = [...new Set((lines || []).map((l) => l.service_speed_id).filter(Boolean))]
     if (ids.length === 0) return lines
     const { rows } = await query(
-      `SELECT s.*, (SELECT vendor_type FROM vendors WHERE id = $2) AS vendor_type FROM service_speeds s WHERE s.id = ANY($1::uuid[])`,
+      `SELECT s.*, (SELECT vendor_type FROM vendors WHERE id = $2) AS vendor_type, ${OWN_TIMES}
+         FROM service_speeds s LEFT JOIN vendor_service_speeds v ON v.speed_id = s.id AND v.vendor_id = $2
+        WHERE s.id = ANY($1::uuid[])`,
       [ids, vendorId]
     )
-    const byId = new Map(rows.map((r) => [r.id, withTypeTimes(r)]))
+    const byId = new Map(rows.map((r) => [r.id, withOwnTimes(r)]))
     return lines.map((l) => {
       const speed = byId.get(l.service_speed_id)
       if (!speed) return l
@@ -251,49 +406,24 @@ export class ServiceSpeedsService {
     })
   }
 
-  /**
-   * `enabled`, and/or this laundry's own price: `feePaise` (flat) or `percentBps`.
-   * Sending either as null goes back to the admin's price.
-   */
+  /** A laundry switches a service it was given on or off. Price and times are the admin's (`saveForVendor`). */
   async saveVendorSetting(vendorId, speedId, body) {
-    const { enabled, feePaise, percentBps } = body || {}
-    if (enabled === undefined && feePaise === undefined && percentBps === undefined) throw fail('Nothing to change')
-    if (enabled !== undefined && typeof enabled !== 'boolean') throw fail('enabled must be true or false')
-    if (feePaise != null && !isFee(feePaise)) throw fail('Fee must be between ₹0 and ₹100000')
-    if (percentBps != null && !isPercent(percentBps)) throw fail('Percentage must be between 0% and 500%')
-    const price = percentBps != null ? ['PERCENT', null, percentBps]
-      : feePaise != null ? ['FLAT', feePaise, null]
-        : feePaise === null || percentBps === null ? [null, null, null] : null
-
-    const client = await getClient()
-    try {
-      await client.query('BEGIN')
-      const { rows } = await client.query(
-        `SELECT is_default, vendor_type_rules, (SELECT vendor_type FROM vendors WHERE id = $2) AS vendor_type
-           FROM service_speeds WHERE id = $1 AND is_active`, [speedId, vendorId])
-      if (!rows[0] || !offeredToType(rows[0])) throw fail('Service not found', 'SPEED_NOT_FOUND', 404)
-      if (rows[0].is_default) throw fail('The normal service is always available and free', 'DEFAULT_SPEED_LOCKED')
-
-      await client.query(
-        `INSERT INTO vendor_service_speeds (vendor_id, speed_id, enabled)
-         VALUES ($1, $2, COALESCE((SELECT express_pickup_available FROM vendors WHERE id = $1), false))
-         ON CONFLICT DO NOTHING`,
-        [vendorId, speedId]
-      )
-      if (enabled !== undefined) {
-        await client.query(`UPDATE vendor_service_speeds SET enabled = $3, updated_at = NOW() WHERE vendor_id = $1 AND speed_id = $2`, [vendorId, speedId, enabled])
-      }
-      if (price) {
-        await client.query(`UPDATE vendor_service_speeds SET fee_type = $3, fee_paise = $4, surcharge_bps = $5, updated_at = NOW() WHERE vendor_id = $1 AND speed_id = $2`, [vendorId, speedId, ...price])
-      }
-      const all = await this.listForVendorSettings(vendorId, client)
-      await client.query('COMMIT')
-      return all.find((s) => s.id === speedId)
-    } catch (err) {
-      await client.query('ROLLBACK')
-      throw err
-    } finally {
-      client.release()
+    const { enabled } = body || {}
+    // Older vendor apps still have a "Change price" button.
+    if (['feePaise', 'percentBps', 'feeType'].some((key) => body?.[key] !== undefined)) {
+      throw fail('LNDRY sets the price of this service. Contact LNDRY to change it.', 'PRICE_SET_BY_ADMIN', 403)
     }
+    if (enabled === undefined) throw fail('Nothing to change')
+    if (typeof enabled !== 'boolean') throw fail('enabled must be true or false')
+
+    const row = (await this._rowsForVendor(vendorId)).find((r) => r.id === speedId)
+    if (!row || !givenToVendor(row)) throw fail('Service not found', 'SPEED_NOT_FOUND', 404)
+    if (row.is_default) throw fail('The normal service is always available and free', 'DEFAULT_SPEED_LOCKED')
+    await query(
+      `INSERT INTO vendor_service_speeds (vendor_id, speed_id, enabled) VALUES ($1, $2, $3)
+       ON CONFLICT (vendor_id, speed_id) DO UPDATE SET enabled = $3, updated_at = NOW()`,
+      [vendorId, speedId, enabled]
+    )
+    return this._toVendorDto({ ...row, vendor_enabled: enabled })
   }
 }
