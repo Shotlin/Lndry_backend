@@ -6,7 +6,7 @@ const COMMIT_CHECK_DELAYS = [150, 400, 1000, 2500]
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 /**
- * Tell the customer's open app that their order moved to a new status.
+ * Tell the open apps (customer, laundry, admin) that an order moved to a new status.
  *
  * The status event is recorded inside a transaction, so telling the app at that
  * moment would make it fetch the OLD status. We therefore wait until the event
@@ -20,18 +20,20 @@ export async function emitOrderStatusLive({ orderId, eventId }, { query, io, del
   for (const ms of delays) {
     await wait(ms)
     const { rows } = await query(
-      `SELECT o.user_id, o.status
+      `SELECT o.user_id, o.vendor_id, o.status
          FROM order_events e
          JOIN orders o ON o.id = e.order_id
         WHERE e.id = $1`,
       [eventId]
     )
     if (!rows[0]) continue
-    const { user_id: userId, status } = rows[0]
+    const { user_id: userId, vendor_id: vendorId, status } = rows[0]
     const data = { orderId, status, timestamp: new Date().toISOString() }
     // One emit to all rooms: a socket that is in two of them gets it once.
     let target = io.to(`order:${orderId}`).to('admin:dashboard')
     if (userId) target = target.to(`user:${userId}`)
+    // The laundry's open order screen must move when the customer acts.
+    if (vendorId) target = target.to(`shop:${vendorId}`)
     target.emit('order:status', data)
     return true
   }

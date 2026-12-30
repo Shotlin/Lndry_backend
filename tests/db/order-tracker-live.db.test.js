@@ -55,6 +55,14 @@ describe.skipIf(!DB_TESTS)('customer order tracker (real PostgreSQL + socket)', 
     await new Promise((res, rej) => { socket.on('connect', res); socket.on('connect_error', rej) })
     socket.on('order:status', (d) => events.push(d))
 
+    // The laundry's phone listens too: its open order screen must move with every step.
+    const shopSocket = connect(`http://127.0.0.1:${app.server.address().port}`, {
+      auth: { token: tokenFor(owner, { shopId: vendor.id, shopRole: 'VENDOR_OWNER' }) }, transports: ['websocket'],
+    })
+    await new Promise((res, rej) => { shopSocket.on('connect', res); shopSocket.on('connect_error', rej) })
+    const shopEvents = []
+    shopSocket.on('order:status', (d) => shopEvents.push(d))
+
     const detail = async () => {
       const res = await app.inject({
         method: 'GET', url: `/api/v1/orders/${orderId}`, headers: { authorization: `Bearer ${token}` },
@@ -67,6 +75,7 @@ describe.skipIf(!DB_TESTS)('customer order tracker (real PostgreSQL + socket)', 
       await action()
       await expect.poll(() => events.at(-1)?.status, { timeout: 5000, interval: 50 }).toBe(expected)
       expect(events.at(-1).orderId).toBe(orderId)
+      await expect.poll(() => shopEvents.at(-1)?.status, { timeout: 5000, interval: 50 }).toBe(expected)
       const order = await detail()
       expect(order.status).toBe(expected)
       return order
@@ -88,5 +97,6 @@ describe.skipIf(!DB_TESTS)('customer order tracker (real PostgreSQL + socket)', 
     expect(order.deliveryCaptainContact).toBe(captain.phone)
     expect(order.deliveryCaptainPhone).toBeNull()
     await step('OUT_FOR_DELIVERY', () => rider.startDelivery(captain.id, orderId))
+    shopSocket.close()
   }, 60000)
 })
