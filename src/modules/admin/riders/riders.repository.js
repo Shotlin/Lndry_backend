@@ -1,4 +1,5 @@
 import { query, getClient } from '../../../config/database.js'
+import { decryptRow } from '../../../utils/field-crypto.js'
 
 export class AdminRidersRepository {
   async findAll({ offset, limit, search, status, sortBy = 'created_at', sortOrder = 'DESC' }) {
@@ -51,7 +52,7 @@ export class AdminRidersRepository {
        WHERE u.id = $1 AND u.role = 'RIDER'`,
       [riderId]
     )
-    return rider || null
+    return decryptRow(rider || null)
   }
 
   async getEarnings(riderId, { startDate, endDate }) {

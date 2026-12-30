@@ -163,10 +163,20 @@ export function audiencePredicate(spec) {
   }
 }
 
+/**
+ * Campaigns are promotional: whoever withdrew MARKETING consent (latest choice)
+ * is left out. Order updates do not come through here.
+ */
+const MARKETING_ALLOWED = `NOT EXISTS (
+  SELECT 1 FROM user_consents c
+   WHERE c.user_id = ft.user_id AND c.purpose = 'MARKETING' AND c.granted = false
+     AND NOT EXISTS (SELECT 1 FROM user_consents newer
+                      WHERE newer.user_id = c.user_id AND newer.purpose = 'MARKETING' AND newer.seq > c.seq))`
+
 function deviceSelect(spec) {
   const { where, params } = audiencePredicate(spec)
   return {
-    sql: `SELECT ${DEVICE_COLUMNS} ${DEVICE_FROM} WHERE ft.is_active = true AND (${where})`,
+    sql: `SELECT ${DEVICE_COLUMNS} ${DEVICE_FROM} WHERE ft.is_active = true AND (${where}) AND ${MARKETING_ALLOWED}`,
     params,
   }
 }

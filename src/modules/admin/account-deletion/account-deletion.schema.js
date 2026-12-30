@@ -14,6 +14,7 @@ const customerRequestProperties = {
   reviewNote:          { type: ['string', 'null'] },
   scheduledDeletionAt: { type: ['string', 'null'] },
   completedAt:         { type: ['string', 'null'] },
+  cancelledAt:         { type: ['string', 'null'] },
 }
 
 const adminRequestProperties = {
@@ -128,5 +129,12 @@ export const rejectAccountDeletionSchema = {
   summary: 'Reject a deletion request — the account stays active [ADMIN]',
   params: idParams,
   body: decisionBody,
+  response: { 200: oneRequestResponse(customerRequestProperties) },
+}
+
+export const cancelAccountDeletionSchema = {
+  tags: ['Account Deletion'],
+  summary: 'Cancel a deletion request and restore the account [ADMIN]',
+  params: idParams,
   response: { 200: oneRequestResponse(customerRequestProperties) },
 }

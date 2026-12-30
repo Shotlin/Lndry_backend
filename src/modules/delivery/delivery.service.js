@@ -11,6 +11,8 @@ import { buildCustomerOrderEventNotification } from '../notifications/customer-o
 import { UploadsService } from '../uploads/uploads.service.js'
 import { OrderOtpService } from '../order-otp/order-otp.service.js'
 import { getClient } from '../../config/database.js'
+import { CAPTAIN_DOCUMENT_TYPES, isPrivateUrl, readPrivateDocument, removePrivateDocument, savePrivateDocument } from '../../utils/private-files.js'
+import { deleteLocalImage, localPublicIdFromUrl } from '../../utils/local-image-storage.js'
 
 const INLINE_AUTO_ASSIGN_IN_NON_PROD =
   process.env.AUTO_ASSIGN_INLINE === 'true' ||
@@ -72,14 +74,35 @@ export class DeliveryService {
   }
 
   async uploadDocument({ riderId, fileStream, docType }) {
-    // 1. Upload to Cloudinary
-    const result = await this.uploadsService.uploadImage(fileStream, {
-      folder: `laundry-app/riders/${riderId}/documents`,
-    })
+    if (!CAPTAIN_DOCUMENT_TYPES.includes(docType)) {
+      fileStream.resume?.()
+      throw Object.assign(new Error('Unknown document type'), { statusCode: 400, code: 'INVALID_DOCUMENT_TYPE' })
+    }
+    const previous = (await this.repository.getDocuments(riderId)).find((d) => d.doc_type === docType)?.doc_url
 
-    // 2. Save to DB
-    const doc = await this.repository.saveDocument(riderId, docType, result.url)
+    // Captain papers are private: stored encrypted, served only by the authenticated file routes.
+    const fileUrl = await savePrivateDocument(fileStream, { prefix: 'captain-' })
+    let doc
+    try {
+      doc = await this.repository.saveDocument(riderId, docType, fileUrl)
+    } catch (err) {
+      await removePrivateDocument(fileUrl)
+      throw err
+    }
+
+    // The replaced copy is removed, wherever it was kept.
+    await removePrivateDocument(previous)
+    const oldPublicId = localPublicIdFromUrl(previous)
+    if (oldPublicId) await deleteLocalImage(oldPublicId).catch(() => {})
     return doc
+  }
+
+  async readDocumentFile(riderId, documentId) {
+    const doc = (await this.repository.getDocuments(riderId)).find((d) => d.id === documentId)
+    if (!doc || !isPrivateUrl(doc.doc_url)) {
+      throw Object.assign(new Error('Document not found'), { statusCode: 404 })
+    }
+    return readPrivateDocument(doc.doc_url)
   }
 
   // ─── ORDER FLOW ─────────────────────────────────────

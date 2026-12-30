@@ -35,3 +35,6 @@ coverage/
 deploy/production/app.env
 deploy/production/infra.env
 deploy/production/CREDENTIALS_DO_NOT_COMMIT.txt
+
+# Private documents (KYC and captain papers) never belong in git or in an image.
+storage/

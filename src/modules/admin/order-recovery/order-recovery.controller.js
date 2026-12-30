@@ -47,7 +47,8 @@ export class OrderRecoveryController {
     const actor = this._actorCtx(request)
     const result = await this.service.sendReminder(request.params.id, request.body, actor.userId, request.server)
     if (!result.success) {
-      return reply.code(result.code === 'NOT_FOUND' ? 404 : 400).send(error(result.message, result.code || 'VALIDATION_ERROR'))
+      const status = { NOT_FOUND: 404, MARKETING_OPTED_OUT: 409 }[result.code] ?? 400
+      return reply.code(status).send(error(result.message, result.code || 'VALIDATION_ERROR'))
     }
     return reply.code(200).send(success(result, 'Reminder sent'))
   }

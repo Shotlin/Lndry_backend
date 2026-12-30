@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import bcrypt from 'bcrypt'
 import { env } from '../../../config/env.js'
 import { redis } from '../../../config/redis.js'
@@ -9,9 +10,18 @@ import {
   PERMISSIONS,
 } from '../../../utils/permissions.js'
 import { ERROR_CODES } from '../../../constants/errors.js'
+import { decryptField, encryptField } from '../../../utils/field-crypto.js'
 
 // Dashboard sign-in lasts 30 days (the 5m step-up/MFA-pending tokens are unchanged).
 export const ADMIN_SESSION_EXPIRY = '30d'
+
+const TOTP_STEP_SECONDS = 30
+const TOTP_MAX_ATTEMPTS = 5
+const TOTP_LOCK_SECONDS = 15 * 60
+const RECOVERY_CODE_COUNT = 10
+
+const newRecoveryCodes = (count) => Array.from({ length: count }, () => crypto.randomBytes(4).toString('hex'))
+const hashRecoveryCodes = (codes) => Promise.all(codes.map((code) => bcrypt.hash(code, 10)))
 
 /**
  * AdminAuthService
@@ -629,6 +639,7 @@ export class AdminAuthService {
     }
 
     const safeUser = sanitizeUser(user)
+    const twoFactor = { totp_enabled: Boolean(user.totp_enabled), totp_required: env.ADMIN_2FA_ENABLED }
 
     // ── 3. Load active assignments (filters: ss.is_active, ──────────
     //      ss.deleted_at, s.is_active, s.deleted_at) — same source
@@ -644,6 +655,7 @@ export class AdminAuthService {
       // a "no permissions" empty state instead of erroring out.
       const permissions = permsSet ? Array.from(permsSet) : []
       return {
+        ...twoFactor,
         user: safeUser,
         isSuperAdmin: user.platform_role === 'SUPER_ADMIN' || user.platform_role === 'ADMIN',
         vendors: [],
@@ -677,6 +689,7 @@ export class AdminAuthService {
       }
       const summary = sanitizeAssignment(assignment)
       return {
+        ...twoFactor,
         user: safeUser,
         isSuperAdmin: false,
         vendors: [summary],
@@ -691,6 +704,7 @@ export class AdminAuthService {
     // and no active_shop — the client must select one before any
     // shop-scoped permission becomes effective.
     return {
+      ...twoFactor,
       user: safeUser,
       isSuperAdmin: false,
       vendors: assignments.map(sanitizeAssignment),
@@ -1264,27 +1278,7 @@ export class AdminAuthService {
       }
     }
 
-    let verified = false
-    const { authenticator } = await import('otplib')
-    verified = authenticator.verify({ token: code, secret: user.totp_secret })
-
-    if (!verified && Array.isArray(user.totp_recovery_codes)) {
-      const index = user.totp_recovery_codes.indexOf(code)
-      if (index !== -1) {
-        verified = true
-        const updatedCodes = [...user.totp_recovery_codes]
-        updatedCodes.splice(index, 1)
-        await this.repository.saveTotpSecret(userId, user.totp_secret, updatedCodes)
-      }
-    }
-
-    if (!verified) {
-      throw {
-        statusCode: 401,
-        code: ERROR_CODES.INVALID_CREDENTIALS,
-        message: 'Invalid 2FA code',
-      }
-    }
+    await this._checkSecondFactor(user, code, { allowRecovery: true })
 
     const safeUser = sanitizeUser(user)
 
@@ -1435,19 +1429,83 @@ export class AdminAuthService {
     }
   }
 
-  async setupTotp(userId) {
+  /** Two-factor belongs to dashboard sign-ins only (HQ users and shop staff), never to customers. */
+  async _requireDashboardUser(userId) {
     const user = await this.repository.findUserById(userId)
     if (!user) {
       throw { statusCode: 404, message: 'User not found' }
     }
+    if (!user.platform_role && (await this.repository.loadActiveShopAssignments(user.id)).length === 0) {
+      throw {
+        statusCode: 403,
+        code: ERROR_CODES.PERMISSION_DENIED,
+        message: 'Two-factor authentication is only available for dashboard accounts',
+      }
+    }
+    return user
+  }
+
+  /**
+   * The one check behind every place that asks for an authenticator or recovery code:
+   * limited attempts per account, each authenticator code and recovery code usable once.
+   */
+  async _checkSecondFactor(user, code, { allowRecovery = false, statusCode = 401, errorCode = ERROR_CODES.INVALID_CREDENTIALS, message = 'Invalid 2FA code' } = {}) {
+    const attempt = await this.repository.reserveTotpAttempt(user.id)
+    // Over the limit without a lock in place (the lock write never happened): lock now, so it expires.
+    if (attempt > TOTP_MAX_ATTEMPTS) await this.repository.lockTotp(user.id, TOTP_LOCK_SECONDS)
+    if (attempt === null || attempt > TOTP_MAX_ATTEMPTS) {
+      throw {
+        statusCode: 429,
+        code: ERROR_CODES.LOGIN_TEMPORARILY_LOCKED,
+        message: 'Too many wrong codes. Try again in 15 minutes.',
+      }
+    }
+
+    const value = String(code || '').trim()
+    if (await this._matchTotp(user, value) || (allowRecovery && await this._matchRecoveryCode(user, value.toLowerCase()))) {
+      await this.repository.clearTotpAttempts(user.id)
+      return
+    }
+
+    if (attempt >= TOTP_MAX_ATTEMPTS) await this.repository.lockTotp(user.id, TOTP_LOCK_SECONDS)
+    throw { statusCode, code: errorCode, message }
+  }
+
+  async _matchTotp(user, code) {
+    const secret = decryptField(user.totp_secret)
+    if (!secret || !/^\d{6}$/.test(code)) return false
+    const { authenticator } = await import('otplib')
+    // One step of clock drift either way.
+    const delta = authenticator.clone({ window: 1 }).checkDelta(code, secret)
+    if (delta === null) return false
+    return this.repository.claimTotpStep(user.id, Math.floor(Date.now() / 1000 / TOTP_STEP_SECONDS) + delta)
+  }
+
+  async _matchRecoveryCode(user, code) {
+    if (!/^[0-9a-f]{8}$/.test(code)) return false
+    for (const stored of user.totp_recovery_codes || []) {
+      // A stored code is either a bcrypt hash or the earlier format.
+      const matches = stored.startsWith('$2') ? await bcrypt.compare(code, stored) : stored === code
+      if (matches) return this.repository.consumeRecoveryCode(user.id, stored)
+    }
+    return false
+  }
+
+  async setupTotp(userId) {
+    const user = await this._requireDashboardUser(userId)
+    if (user.totp_enabled) {
+      throw {
+        statusCode: 409,
+        code: '2FA_ALREADY_ENABLED',
+        message: 'Two-factor authentication is already on. Turn it off first to set it up again.',
+      }
+    }
     const { authenticator } = await import('otplib')
     const secret = authenticator.generateSecret()
     const otpauthUrl = authenticator.keyuri(user.email, 'LNDRY', secret)
+    const recoveryCodes = newRecoveryCodes(8)
 
-    const crypto = await import('node:crypto')
-    const recoveryCodes = Array.from({ length: 8 }, () => crypto.randomBytes(4).toString('hex'))
-
-    await this.repository.saveTotpSecret(userId, secret, recoveryCodes)
+    await this.repository.saveTotpSecret(userId, encryptField(secret), await hashRecoveryCodes(recoveryCodes))
 
     return {
       secret,
@@ -1457,22 +1515,36 @@ export class AdminAuthService {
   }
 
   async verifyAndEnableTotp(userId, code) {
-    const user = await this.repository.findUserById(userId)
-    if (!user || !user.totp_secret) {
-      throw { statusCode: 400, message: 'TOTP setup not initialized' }
+    const user = await this._requireDashboardUser(userId)
+    if (!user.totp_secret) {
+      throw { statusCode: 400, code: '2FA_NOT_ENABLED', message: 'TOTP setup not initialized' }
     }
-    const { authenticator } = await import('otplib')
-    const verified = authenticator.verify({ token: code, secret: user.totp_secret })
-    if (!verified) {
-      throw { statusCode: 400, message: 'Invalid 2FA code verification failed' }
-    }
+    await this._checkSecondFactor(user, code, {
+      statusCode: 400, errorCode: 'INVALID_2FA_CODE', message: 'Invalid 2FA code verification failed',
+    })
     await this.repository.enableTotp(userId)
     return { success: true }
   }
 
-  async disableTotp(userId) {
+  async disableTotp(userId, code) {
+    const user = await this._requireDashboardUser(userId)
+    if (!user.totp_secret) {
+      throw { statusCode: 400, code: '2FA_NOT_ENABLED', message: 'Two-factor authentication is not enabled' }
+    }
+    await this._checkSecondFactor(user, code, { allowRecovery: true, statusCode: 400, errorCode: 'INVALID_2FA_CODE' })
     await this.repository.disableTotp(userId)
     return { success: true }
+  }
+
+  async regenerateRecoveryCodes(userId, code) {
+    const user = await this._requireDashboardUser(userId)
+    if (!user.totp_enabled) {
+      throw { statusCode: 400, code: '2FA_NOT_ENABLED', message: 'Turn on two-factor authentication first' }
+    }
+    await this._checkSecondFactor(user, code, { statusCode: 400, errorCode: 'INVALID_2FA_CODE' })
+    const codes = newRecoveryCodes(RECOVERY_CODE_COUNT)
+    await this.repository.saveRecoveryCodes(userId, await hashRecoveryCodes(codes))
+    return { codes }
   }
 
   /**
@@ -1501,16 +1573,7 @@ export class AdminAuthService {
       }
     }
 
-    const { authenticator } = await import('otplib')
-    const verified = authenticator.verify({ token: code, secret: user.totp_secret })
-
-    if (!verified) {
-      throw {
-        statusCode: 401,
-        code: ERROR_CODES.INVALID_CREDENTIALS,
-        message: 'Invalid TOTP code',
-      }
-    }
+    await this._checkSecondFactor(user, code, { message: 'Invalid TOTP code' })
 
     return { verified: true }
   }

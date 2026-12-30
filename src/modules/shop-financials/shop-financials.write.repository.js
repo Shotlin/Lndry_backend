@@ -1,4 +1,5 @@
 import { query, getClient } from '../../config/database.js'
+import { decryptRow } from '../../utils/field-crypto.js'
 
 /**
  * Shop Financials WRITE repository — write-side SQL for shop_financials.
@@ -639,7 +640,7 @@ export class ShopFinancialsWriteRepository {
           AND deleted_at IS NULL`,
       [shopId]
     )
-    return rows[0] || null
+    return decryptRow(rows[0] || null)
   }
 
   /**

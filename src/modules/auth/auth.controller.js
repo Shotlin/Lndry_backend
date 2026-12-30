@@ -2,6 +2,7 @@ import { success, error } from '../../utils/apiResponse.js'
 import { env } from '../../config/env.js'
 import { query } from '../../config/database.js'
 import { signAccessToken, signRefreshToken } from '../../utils/jwt.js'
+import { appTokenRole } from '../../utils/session-guard.js'
 
 export class AuthController {
   constructor(service) {
@@ -30,12 +31,17 @@ export class AuthController {
    * POST /verify-otp
    */
   async verifyOtp(request, reply) {
-    const { phone, challenge_id, otp, device, role } = request.body
+    const { phone, challenge_id, otp, device, role, restore, existing_only } = request.body
 
-    const result = await this.service.verifyOtp(phone, challenge_id || otp, otp || role, device || role)
+    const result = await this.service.verifyOtp(phone, challenge_id || otp, otp || role, device || role, {
+      restore: restore === true,
+      existingOnly: existing_only === true,
+    })
 
     if (!result.success) {
-      return reply.code(400).send(error(result.message, 'INVALID_OTP'))
+      const body = { success: false, message: result.message, code: result.code || 'INVALID_OTP' }
+      if (result.data) body.data = result.data
+      return reply.code(result.status || 400).send(body)
     }
 
     if (result.requires_shop_selection) {
@@ -162,10 +168,11 @@ export class AuthController {
       // No role asked for (the legacy /select-shop alias) = the account's own
       // role, exactly what the OTP login issues for a single-shop account.
       const heldRoles = new Set([user.role, assignment.role])
-      const tokenRole = role || user.role
-      if (!heldRoles.has(tokenRole)) {
+      const askedRole = role || user.role
+      if (!heldRoles.has(askedRole)) {
         return reply.code(403).send(error('Insufficient permissions for this role', 'FORBIDDEN'))
       }
+      const tokenRole = await appTokenRole(userId, askedRole)
 
       const accessToken = signAccessToken(
         {
@@ -175,6 +182,7 @@ export class AuthController {
           shopId: vendor_id,
           shopRole: assignment.role,
           permissions: assignment.permissions || [],
+          session_version: user.session_version,
         },
         { expiresIn: '24h' }
       )
@@ -199,18 +207,20 @@ export class AuthController {
       }
     }
 
+    const tokenRole = await appTokenRole(userId, role)
     const accessToken = signAccessToken(
       {
         id: userId,
         phone: user.phone,
-        role
+        role: tokenRole,
+        session_version: user.session_version,
       },
       { expiresIn: '24h' }
     )
 
     return reply.code(200).send(success({
       token: accessToken,
-      role
+      role: tokenRole
     }, 'Role selected successfully'))
   }
 
@@ -267,7 +277,11 @@ export class AuthController {
     // session, which is the old behaviour.
     const { refreshToken, all } = request.body || {}
     const bodyToken = typeof refreshToken === 'string' && refreshToken ? refreshToken : request.cookies?.refreshToken
-    await this.service.logout(request.user.id, { refreshToken: all ? null : bodyToken })
+    await this.service.logout(request.user.id, {
+      all: all === true,
+      refreshToken: all ? null : bodyToken,
+      accessToken: request.user,
+    })
     reply.clearCookie('refreshToken', { path: '/api/v1/auth' })
     return reply.code(200).send(success(null, 'Logged out successfully'))
   }
@@ -276,7 +290,12 @@ export class AuthController {
    * DELETE /account
    */
   async deleteAccount(request, reply) {
-    await this.service.deleteAccount(request.user.id)
+    await this.service.deleteAccount(request.user.id, {
+      userId: request.user.id,
+      role: request.user.role,
+      ip: request.ip,
+      userAgent: request.headers['user-agent'] ?? null,
+    })
     reply.clearCookie('refreshToken', { path: '/api/v1/auth' })
     return reply.code(200).send(success(null, 'Account deleted successfully'))
   }

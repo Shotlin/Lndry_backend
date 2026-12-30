@@ -469,9 +469,59 @@ export class AdminAuthRepository {
   }
 
   async saveTotpSecret(userId, secret, recoveryCodes, client) {
-    const sql = `UPDATE users SET totp_secret = $1, totp_recovery_codes = $2, updated_at = NOW() WHERE id = $3`
+    const sql = `UPDATE users SET totp_secret = $1, totp_recovery_codes = $2, totp_last_step = NULL, updated_at = NOW() WHERE id = $3`
     const runner = client ? client.query.bind(client) : query
     await runner(sql, [secret, recoveryCodes, userId])
+  }
+
+  /**
+   * Counts an attempt before the code is checked, so parallel guesses are limited too.
+   * @returns {Promise<number|null>} attempt number, or null while the account is locked
+   */
+  async reserveTotpAttempt(userId) {
+    const { rows } = await query(
+      `UPDATE users
+          SET totp_failed_count = CASE WHEN totp_locked_until IS NOT NULL THEN 1 ELSE totp_failed_count + 1 END,
+              totp_locked_until = NULL
+        WHERE id = $1 AND (totp_locked_until IS NULL OR totp_locked_until <= NOW())
+        RETURNING totp_failed_count`,
+      [userId]
+    )
+    return rows[0]?.totp_failed_count ?? null
+  }
+
+  async lockTotp(userId, seconds) {
+    await query(
+      `UPDATE users SET totp_locked_until = NOW() + make_interval(secs => $2) WHERE id = $1`,
+      [userId, seconds]
+    )
+  }
+
+  async clearTotpAttempts(userId) {
+    await query(`UPDATE users SET totp_failed_count = 0, totp_locked_until = NULL WHERE id = $1`, [userId])
+  }
+
+  /** True only for the first use of a time step newer than every step used before. */
+  async claimTotpStep(userId, step) {
+    const { rowCount } = await query(
+      `UPDATE users SET totp_last_step = $2 WHERE id = $1 AND (totp_last_step IS NULL OR totp_last_step < $2)`,
+      [userId, step]
+    )
+    return rowCount === 1
+  }
+
+  /** Removes one stored recovery code; true only for the request that removed it. */
+  async consumeRecoveryCode(userId, stored) {
+    const { rowCount } = await query(
+      `UPDATE users SET totp_recovery_codes = array_remove(totp_recovery_codes, $2), updated_at = NOW()
+        WHERE id = $1 AND $2 = ANY(totp_recovery_codes)`,
+      [userId, stored]
+    )
+    return rowCount === 1
+  }
+
+  async saveRecoveryCodes(userId, hashes) {
+    await query(`UPDATE users SET totp_recovery_codes = $2, updated_at = NOW() WHERE id = $1`, [userId, hashes])
   }
 
   async enableTotp(userId, client) {
@@ -481,7 +531,7 @@ export class AdminAuthRepository {
   }
 
   async disableTotp(userId, client) {
-    const sql = `UPDATE users SET totp_enabled = false, totp_secret = NULL, totp_recovery_codes = NULL, updated_at = NOW() WHERE id = $1`
+    const sql = `UPDATE users SET totp_enabled = false, totp_secret = NULL, totp_recovery_codes = NULL, totp_last_step = NULL, updated_at = NOW() WHERE id = $1`
     const runner = client ? client.query.bind(client) : query
     await runner(sql, [userId])
   }

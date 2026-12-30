@@ -9,10 +9,8 @@ export class VendorOrdersController {
   }
 
   async listOrders(request, reply) {
-    console.log('Inside listOrders controller', request.user.id, request.query)
     try {
       const result = await this.service.listOrders(request.user.id, request.query)
-      console.log('listOrders result:', result.orders.length)
       return reply.send(success(result.orders, 'Vendor orders fetched', { pagination: result.pagination }))
     } catch (err) {
       console.error('listOrders Error:', err)

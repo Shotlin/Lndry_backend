@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { DB_TESTS, applyTestEnv, makePool, seedUser, seedVendor } from './harness.js'
 
-/** What a vendor is owed: items + express + delivery fee, minus commission on the items. */
+/** What a vendor is owed: items + express + delivery fee, minus commission on items + express. */
 describe.skipIf(!DB_TESTS)('daily settlement (real PostgreSQL)', () => {
   let pool, vendor, svc, VendorOrdersService, ShopTransactionsRepository
 
@@ -31,19 +31,19 @@ describe.skipIf(!DB_TESTS)('daily settlement (real PostgreSQL)', () => {
     for (let run = 0; run < 2; run++) {
       const { row } = await svc.settleShopForPeriod(vendor.id, 'DAILY', '2026-12-24', '2026-12-24')
       expect(Object.fromEntries(['gross_revenue', 'platform_commission', 'delivery_costs', 'net_revenue', 'payout_amount'].map((k) => [k, Number(row[k])])))
-        .toEqual({ gross_revenue: 1649.4, platform_commission: 88.8, delivery_costs: 0, net_revenue: 1560.6, payout_amount: 1560.6 })
+        .toEqual({ gross_revenue: 1649.4, platform_commission: 152.04, delivery_costs: 0, net_revenue: 1497.36, payout_amount: 1497.36 })
     }
     const { rows: orders } = await pool.query(
       'SELECT o.subtotal, o.delivery_fee, o.fee_breakdown, v.commission_rate AS vendor_commission_rate FROM orders o JOIN vendors v ON v.id = o.vendor_id WHERE o.vendor_id = $1', [vendor.id])
     const app = new VendorOrdersService()
     app.feeSettingsService = { resolveForShop: async () => ({ config: { gst_enabled: false, gst_rate: 18 } }) }
     await app._attachVendorEarnings(orders, vendor.id)
-    expect(orders.map((o) => o.vendor_payout_amount).sort((a, b) => a - b)).toEqual([90, 1470.6])
+    expect(orders.map((o) => o.vendor_payout_amount).sort((a, b) => a - b)).toEqual([90, 1407.36])
   })
 
   it('the ledger ends on the same amount, with no captain cost taken off', async () => {
     const { rows } = await pool.query('SELECT type, amount, balance_after FROM shop_transactions WHERE vendor_id = $1 ORDER BY created_at', [vendor.id])
     expect(rows.map((r) => r.type).sort()).toEqual(['DELIVERY_FEE', 'ORDER_REVENUE', 'ORDER_REVENUE', 'PLATFORM_COMMISSION', 'PLATFORM_COMMISSION'])
-    expect((await new ShopTransactionsRepository().findCurrentBalance(vendor.id)).balance).toBe('1560.60')
+    expect((await new ShopTransactionsRepository().findCurrentBalance(vendor.id)).balance).toBe('1497.36')
   })
 })

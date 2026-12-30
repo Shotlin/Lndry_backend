@@ -1,3 +1,4 @@
+import { disconnectUser } from '../../../utils/session-guard.js'
 import { AdminCustomersRepository } from './customers.repository.js'
 import { logAdminActivity } from '../../../utils/activityLogger.js'
 import { NotificationsRepository } from '../../notifications/notifications.repository.js'
@@ -45,6 +46,7 @@ export class AdminCustomersService {
 
   async toggleBlock(userId, blocked, adminId, ip) {
     const user = await repo.toggleBlock(userId, blocked)
+    if (blocked) await disconnectUser(userId)
     logAdminActivity(adminId, blocked ? 'BLOCK_USER' : 'UNBLOCK_USER', 'user', userId, null, null, ip)
     return user
   }

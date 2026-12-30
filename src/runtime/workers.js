@@ -93,6 +93,10 @@ export async function startWorkerRuntime() {
   )
   startAccountDeletionWorker()
 
+  // Daily purge of records that have passed their keeping time.
+  const { startDataRetentionWorker } = await import('../workers/data-retention.worker.js')
+  startDataRetentionWorker()
+
   // Publishes vendors to the customer marketplace as soon as they are
   // service-ready (approved + services + slots + location) — see
   // modules/vendors/vendor-publishing.js.
@@ -169,6 +173,8 @@ export async function closeWorkerRuntime() {
     '../workers/account-deletion.worker.js'
   )
   stopAccountDeletionWorker()
+  const { stopDataRetentionWorker } = await import('../workers/data-retention.worker.js')
+  stopDataRetentionWorker()
   await closeBullMQ()
   logger.info('BullMQ queues and workers closed')
 }

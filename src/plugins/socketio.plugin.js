@@ -12,6 +12,9 @@ import { redis } from '../config/redis.js'
 import { query } from '../config/database.js'
 import { normalizeActorRole } from '../utils/actor-role.js'
 import { buildOriginChecker, parseCookieHeader } from '../utils/origin-allowlist.js'
+import { checkSession, DISCONNECT_CHANNEL } from '../utils/session-guard.js'
+
+export { disconnectUser } from '../utils/session-guard.js'
 
 const RIDER_LOCATION_PREFIX = 'rider:location:'
 const RIDER_LOCATION_TTL = 300 // 5 minutes
@@ -132,7 +135,7 @@ async function socketioPlugin(fastify) {
   io.adapter(createAdapter(pubClient, subClient))
 
   // ─── AUTH MIDDLEWARE ──────────────────────────────────
-  io.use((socket, next) => {
+  io.use(async (socket, next) => {
     // Mobile apps send the token explicitly. The admin dashboard keeps its access
     // token in an httpOnly cookie (JS cannot read it), which the browser attaches
     // to the handshake itself.
@@ -147,6 +150,13 @@ async function socketioPlugin(fastify) {
 
     try {
       const decoded = jwt.verify(token, env.JWT_ACCESS_SECRET)
+      const ended = await checkSession(decoded)
+      // Apps sign out on SESSION_INVALID; a merely expired token never says it.
+      if (ended) {
+        const refusal = new Error(`SESSION_INVALID: Invalid session (${ended.code})`)
+        refusal.data = { code: ended.code }
+        return next(refusal)
+      }
       socket.user = normalizeActorRole(decoded) // { id, phone, role }
       next()
     } catch (err) {
@@ -154,6 +164,20 @@ async function socketioPlugin(fastify) {
       next(new Error('Invalid or expired token'))
     }
   })
+
+  // Sign-out-everywhere, deletion and blocking can happen in another process
+  // (another API instance or the worker): each process drops its own sockets.
+  const sessionEvents = redis.duplicate()
+  try {
+    sessionEvents.on('message', (_channel, userId) => {
+      io.local.in(`user:${userId}`).disconnectSockets(true)
+    })
+    sessionEvents.subscribe(DISCONNECT_CHANNEL).catch((err) => {
+      logger.warn({ err: err.message }, 'Session event subscription failed')
+    })
+  } catch (err) {
+    logger.warn({ err: err.message }, 'Session event subscription unavailable')
+  }
 
   // ─── CONNECTION HANDLER ──────────────────────────────
   io.on('connection', (socket) => {
@@ -423,6 +447,7 @@ async function socketioPlugin(fastify) {
     io.close()
     pubClient.disconnect()
     subClient.disconnect()
+    sessionEvents.disconnect?.()
   })
 
   logger.info('Socket.IO initialized')

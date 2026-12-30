@@ -1,6 +1,7 @@
 import { cacheGet, cacheSet, cacheDel, cacheDeletePattern } from '../../utils/cache.js'
 import { logger } from '../../config/logger.js'
 import { emit as emitAudit } from '../../utils/audit-log.js'
+import { decryptRow, encryptFields } from '../../utils/field-crypto.js'
 import { allocationQueue } from '../../config/bullmq.js'
 
 const CACHE_PREFIX = 'lndry:vendors:v1'
@@ -77,6 +78,15 @@ function shopFieldsChanged(before, after) {
   )
 }
 
+/** Audit rows keep only the last four characters of PAN, IFSC and holder name. */
+function maskForAudit(row) {
+  const out = { ...row }
+  for (const key of ['bank_ifsc', 'bank_holder_name', 'pan_number']) {
+    if (out[key]) out[key] = `••••${String(out[key]).slice(-4)}`
+  }
+  return out
+}
+
 /**
  * Shops service — business logic with Redis caching
  * Handles slug generation, branch code generation, cache invalidation
@@ -120,11 +130,12 @@ export class ShopsService {
   async getById(id) {
     const cacheKey = `${CACHE_PREFIX}:${id}`
     const cached = await cacheGet(cacheKey)
-    if (cached) return cached
+    if (cached) return decryptRow(cached)
 
     const shop = await this.repo.findById(id)
     if (shop) {
-      await cacheSet(cacheKey, shop, CACHE_TTL)
+      // Bank and PAN details are not kept readable in the cache.
+      await cacheSet(cacheKey, encryptFields(shop), CACHE_TTL)
     }
     return shop
   }
@@ -229,8 +240,8 @@ export class ShopsService {
         actor_shop_id: id,
         target_type: 'shop',
         target_id: id,
-        before: existing,
-        after: shop,
+        before: maskForAudit(existing),
+        after: maskForAudit(shop),
         ip_address: ip,
         user_agent: userAgent,
       })

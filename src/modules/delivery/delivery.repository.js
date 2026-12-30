@@ -1,6 +1,7 @@
 import { query, getClient } from '../../config/database.js'
 import { redis } from '../../config/redis.js'
 import { logger } from '../../config/logger.js'
+import { decryptRow } from '../../utils/field-crypto.js'
 
 const RIDER_LOCATION_PREFIX = 'rider:location:'
 const DELIVERY_OTP_PREFIX = 'delivery:otp:'
@@ -21,7 +22,7 @@ export class DeliveryRepository {
        WHERE rp.user_id = $1`,
       [userId]
     )
-    return rows[0] || null
+    return decryptRow(rows[0] || null)
   }
 
   async saveDocument(riderId, docType, docUrl) {

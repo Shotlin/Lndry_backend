@@ -1,8 +1,11 @@
 import { query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
+import { decryptRow, encryptFields } from '../../utils/field-crypto.js'
+import { removePrivateDocument } from '../../utils/private-files.js'
 
 export class VendorsRepository {
-  async create(data) {
+  async create(input) {
+    const data = encryptFields(input)
     const { rows } = await query(
       `INSERT INTO vendors (
         name, slug, branch_code, description, logo_url, banner_url,
@@ -54,7 +57,7 @@ export class VendorsRepository {
         data.express_pickup_available || false
       ]
     )
-    return rows[0]
+    return decryptRow(rows[0])
   }
 
   async findById(id) {
@@ -74,7 +77,7 @@ export class VendorsRepository {
       WHERE id = $1 AND deleted_at IS NULL`,
       [id]
     )
-    return rows[0] || null
+    return decryptRow(rows[0] || null)
   }
 
   async findByUserId(userId) {
@@ -96,10 +99,11 @@ export class VendorsRepository {
       LIMIT 1`,
       [userId]
     )
-    return rows[0] || null
+    return decryptRow(rows[0] || null)
   }
 
-  async update(id, data) {
+  async update(id, input) {
+    const data = encryptFields(input)
     const fieldMap = {
       name: 'name',
       owner_name: 'owner_name',
@@ -173,7 +177,7 @@ export class VendorsRepository {
         google_business_url, google_rating, google_review_count, google_business_name`,
       params
     )
-    return rows[0] || null
+    return decryptRow(rows[0] || null)
   }
 
   /**
@@ -382,7 +386,7 @@ export class VendorsRepository {
 
   async getDocumentById(docId) {
     const { rows } = await query(
-      `SELECT id, vendor_id, document_type, file_url, status, rejection_reason, created_at
+      `SELECT id, vendor_id, vendor_application_id, document_type, file_url, status, rejection_reason, created_at
        FROM vendor_documents
        WHERE id = $1`,
       [docId]
@@ -413,7 +417,7 @@ export class VendorsRepository {
       `SELECT * FROM vendor_applications WHERE id = $1`,
       [id]
     )
-    return rows[0] || null
+    return decryptRow(rows[0] || null)
   }
 
   async findApplicationByOwnerId(ownerId) {
@@ -421,7 +425,7 @@ export class VendorsRepository {
       `SELECT * FROM vendor_applications WHERE owner_id = $1 LIMIT 1`,
       [ownerId]
     )
-    return rows[0] || null
+    return decryptRow(rows[0] || null)
   }
 
   async createApplication(data) {
@@ -437,10 +441,11 @@ export class VendorsRepository {
       RETURNING *`,
       [data.owner_id, data.name]
     )
-    return rows[0]
+    return decryptRow(rows[0])
   }
 
-  async updateApplication(id, data) {
+  async updateApplication(id, input) {
+    const data = encryptFields(input)
     const fieldMap = {
       name: 'name',
       owner_name: 'owner_name',
@@ -499,23 +504,24 @@ export class VendorsRepository {
        RETURNING *`,
       params
     )
-    return rows[0] || null
+    return decryptRow(rows[0] || null)
   }
 
   async addApplicationDocument(appId, type, fileUrl) {
     // Re-uploading (the app's "Replace" action) should supersede the prior
     // document of the same type, not accumulate alongside it — otherwise the
     // admin review queue shows every past attempt as a separate pending row.
-    await query(
-      `DELETE FROM vendor_documents WHERE vendor_application_id = $1 AND document_type = $2`,
-      [appId, type]
-    )
     const { rows } = await query(
       `INSERT INTO vendor_documents (vendor_application_id, document_type, file_url)
        VALUES ($1, $2, $3)
        RETURNING id, vendor_application_id, document_type, file_url, status, rejection_reason, created_at`,
       [appId, type, fileUrl]
     )
+    const replaced = await query(
+      `DELETE FROM vendor_documents WHERE vendor_application_id = $1 AND document_type = $2 AND id <> $3 RETURNING file_url`,
+      [appId, type, rows[0].id]
+    )
+    for (const old of replaced?.rows || []) await removePrivateDocument(old.file_url)
     return rows[0]
   }
 

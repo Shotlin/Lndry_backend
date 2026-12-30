@@ -32,6 +32,8 @@ import {
  */
 function resolveShopId(request) {
   return (
+    // Set by the route guard for everyone who is not platform HQ: their own shop.
+    request.ownShopId ||
     request.params?.shopId ||
     request.user?.shopId ||
     request.user?.vendor_id ||

@@ -245,7 +245,8 @@ export class AdminRepository {
     const result = await query(sql, params)
 
     return {
-      riders: result.rows,
+      // Bank details are only shown on the single-rider screen.
+      riders: result.rows.map((row) => ({ ...row, bank_account_number: null, bank_ifsc: null })),
       pagination: {
         page: Math.floor(offset / limit) + 1,
         limit,

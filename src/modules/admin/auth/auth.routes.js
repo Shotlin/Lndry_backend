@@ -9,7 +9,9 @@ import {
   changePasswordSchema,
   verify2faSchema,
   enable2faSchema,
+  secondFactorSchema,
 } from './auth.schema.js'
+import { mfaOrAuthenticate } from './mfa-token.js'
 import { requireNoForcePassword } from '../../../middlewares/require-no-force-password.js'
 
 /**
@@ -50,6 +52,8 @@ export default async function adminAuthRoutes(fastify) {
   const repository = new AdminAuthRepository()
   const service = new AdminAuthService(repository)
   const controller = new AdminAuthController(service)
+  // The two routes a pending two-factor sign-in may use: finish it, or give up.
+  const pendingOrSignedIn = mfaOrAuthenticate(fastify)
 
   // ── PUBLIC ────────────────────────────────────────────────────────
   // POST /login — 10 req / 60s / IP per R18.11. No preHandler: this
@@ -149,7 +153,7 @@ export default async function adminAuthRoutes(fastify) {
   fastify.post(
     '/logout',
     {
-      preHandler: [fastify.authenticate, requireNoForcePassword],
+      preHandler: [pendingOrSignedIn, requireNoForcePassword],
       config: {
         rateLimit: {
           max: 20,
@@ -165,7 +169,7 @@ export default async function adminAuthRoutes(fastify) {
     '/verify-2fa',
     {
       schema: verify2faSchema,
-      preHandler: [fastify.authenticate],
+      preHandler: [pendingOrSignedIn],
       config: {
         rateLimit: {
           max: 5,
@@ -176,11 +180,22 @@ export default async function adminAuthRoutes(fastify) {
     controller.verify2FA.bind(controller),
   )
 
+  // Two-factor settings belong to the dashboard sign-in: only its tokens carry an email.
+  const dashboardSignInOnly = async (request, reply) => {
+    if (!request.user?.email) {
+      return reply.code(403).send({
+        success: false,
+        message: 'Sign in to the dashboard with your email and password first',
+        code: 'DASHBOARD_LOGIN_REQUIRED',
+      })
+    }
+  }
+
   // POST /2fa/setup — Setup TOTP details
   fastify.post(
     '/2fa/setup',
     {
-      preHandler: [fastify.authenticate],
+      preHandler: [fastify.authenticate, dashboardSignInOnly],
     },
     controller.setup2FA.bind(controller),
   )
@@ -190,18 +205,30 @@ export default async function adminAuthRoutes(fastify) {
     '/2fa/verify-and-enable',
     {
       schema: enable2faSchema,
-      preHandler: [fastify.authenticate],
+      preHandler: [fastify.authenticate, dashboardSignInOnly],
     },
     controller.verifyAndEnable2FA.bind(controller),
   )
 
-  // POST /2fa/disable — Disable 2FA
+  // POST /2fa/disable — Disable 2FA (needs a valid code)
   fastify.post(
     '/2fa/disable',
     {
-      preHandler: [fastify.authenticate],
+      schema: secondFactorSchema,
+      preHandler: [fastify.authenticate, dashboardSignInOnly],
     },
     controller.disable2FA.bind(controller),
+  )
+
+  // POST /2fa/recovery-codes — new one-time recovery codes (needs a valid code)
+  fastify.post(
+    '/2fa/recovery-codes',
+    {
+      schema: secondFactorSchema,
+      preHandler: [fastify.authenticate, dashboardSignInOnly],
+      config: { rateLimit: { max: 5, timeWindow: '60 seconds' } },
+    },
+    controller.recoveryCodes.bind(controller),
   )
 
   // ── STEP-UP 2FA ────────────────────────────────────────────────────

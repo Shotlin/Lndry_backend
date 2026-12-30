@@ -1,9 +1,15 @@
 import { success, error } from '../../utils/apiResponse.js'
 import { sendCaughtError } from '../../utils/db-errors.js'
-import fs from 'node:fs'
-import path from 'node:path'
-import crypto from 'node:crypto'
+import { KYC_DOCUMENT_TYPES, removePrivateDocument, savePrivateDocument } from '../../utils/private-files.js'
 import { getDefaultCatalogue, buildDefaultPriceSheet, parseDefaultPriceSheet } from './vendor-rates-sheet.js'
+
+/** Upload failures keep their own code (FILE_TOO_LARGE, INVALID_FILE_TYPE) so clients can react to it. */
+function sendUploadError(reply, err) {
+  if (err?.statusCode < 500 && typeof err.code === 'string') {
+    return reply.code(err.statusCode).send(error(err.message, err.code))
+  }
+  return sendCaughtError(reply, err, 'Upload failed')
+}
 
 export class VendorsController {
   constructor(service) {
@@ -93,23 +99,19 @@ export class VendorsController {
     const data = await request.file()
     if (!data) return reply.code(400).send(error('No file provided'))
     const documentType = data.fields.document_type?.value
-    if (!documentType) return reply.code(400).send(error('document_type is required'))
+    if (!KYC_DOCUMENT_TYPES.includes(documentType)) {
+      data.file.resume()
+      return reply.code(400).send(error(documentType ? 'Unknown document_type' : 'document_type is required'))
+    }
+    let fileUrl
     try {
-      const filename = `${crypto.randomUUID()}${path.extname(data.filename)}`
-      const storageDir = path.join(process.cwd(), 'storage', 'documents')
-      fs.mkdirSync(storageDir, { recursive: true })
-      const writeStream = fs.createWriteStream(path.join(storageDir, filename))
-      await new Promise((resolve, reject) => {
-        data.file.pipe(writeStream)
-        writeStream.on('finish', resolve)
-        writeStream.on('error', reject)
-        data.file.on('error', reject)
-      })
-      const doc = await this.service.adminAddVendorDocument(request.params.id, documentType, `private://documents/${filename}`)
+      fileUrl = await savePrivateDocument(data.file)
+      const doc = await this.service.adminAddVendorDocument(request.params.id, documentType, fileUrl)
       return reply.code(201).send(success(doc, 'Document uploaded'))
     } catch (err) {
+      await removePrivateDocument(fileUrl)
       request.log.error({ err }, 'Admin vendor document upload failed')
-      return sendCaughtError(reply, err, 'Upload failed')
+      return sendUploadError(reply, err)
     }
   }
 
@@ -165,6 +167,8 @@ export class VendorsController {
       return reply
         .code(200)
         .header('Content-Type', contentType)
+        .header('Cache-Control', 'private, no-store')
+        .header('X-Content-Type-Options', 'nosniff')
         .send(buffer)
     } catch (err) {
       return sendCaughtError(reply, err, 'Failed to preview KYC document')
@@ -239,35 +243,23 @@ export class VendorsController {
     }
 
     const documentType = data.fields.document_type?.value
-    if (!documentType) {
-      return reply.code(400).send(error('document_type is required'))
+    if (!KYC_DOCUMENT_TYPES.includes(documentType)) {
+      data.file.resume()
+      return reply.code(400).send(error(documentType ? 'Unknown document_type' : 'document_type is required'))
     }
 
+    let fileUrl
     try {
-      const documentId = crypto.randomUUID()
-      const extension = path.extname(data.filename)
-      const filename = `${documentId}${extension}`
-      
-      const storageDir = path.join(process.cwd(), 'storage', 'documents')
-      if (!fs.existsSync(storageDir)) {
-        fs.mkdirSync(storageDir, { recursive: true })
-      }
-      
-      const filePath = path.join(storageDir, filename)
-      const writeStream = fs.createWriteStream(filePath)
-      
-      await new Promise((resolve, reject) => {
-        data.file.pipe(writeStream)
-        data.file.on('end', resolve)
-        data.file.on('error', reject)
-      })
-
-      const fileUrl = `private://documents/${filename}`
+      // Ownership is checked before anything is written to disk.
+      await this.service.verifyApplicationAccess(request.user.id, id)
+      fileUrl = await savePrivateDocument(data.file)
       const doc = await this.service.addApplicationDocument(request.user.id, id, documentType, fileUrl)
       return reply.code(201).send(success({ document_id: doc.id }, 'Document uploaded successfully'))
     } catch (err) {
+      if (!data.file.readableEnded) data.file.resume()
+      await removePrivateDocument(fileUrl)
       request.log.error({ err }, 'Onboarding document upload failed')
-      return sendCaughtError(reply, err, 'Upload failed')
+      return sendUploadError(reply, err)
     }
   }
 

@@ -13,7 +13,7 @@ export class AuthRepository {
   async findByPhone(phone) {
     const { rows } = await query(
       `SELECT id, phone, email, name, role, avatar_url, is_active, created_at,
-              deletion_scheduled_at
+              deletion_scheduled_at, session_version, is_blocked
        FROM users WHERE phone = $1`,
       [phone]
     )
@@ -27,7 +27,7 @@ export class AuthRepository {
     if (tail.length !== 10) return null
     const { rows: loose } = await query(
       `SELECT id, phone, email, name, role, avatar_url, is_active, created_at,
-              deletion_scheduled_at
+              deletion_scheduled_at, session_version, is_blocked
        FROM users
        WHERE RIGHT(regexp_replace(phone, '[^0-9]', '', 'g'), 10) = $1
        ORDER BY created_at ASC
@@ -44,7 +44,7 @@ export class AuthRepository {
    */
   async findById(id) {
     const { rows } = await query(
-      `SELECT id, phone, email, name, role, avatar_url, is_active, created_at
+      `SELECT id, phone, email, name, role, avatar_url, is_active, created_at, session_version
        FROM users WHERE id = $1`,
       [id]
     )
@@ -61,7 +61,7 @@ export class AuthRepository {
     const { rows } = await query(
       `INSERT INTO users (phone, role, referral_code)
        VALUES ($1, $2, $3)
-       RETURNING id, phone, name, role, is_active, created_at`,
+       RETURNING id, phone, name, role, is_active, created_at, session_version`,
       [phone, role, referralCode]
     )
     return rows[0]
@@ -123,24 +123,6 @@ export class AuthRepository {
     await query(
       `UPDATE users SET fcm_token = $1, updated_at = NOW() WHERE id = $2`,
       [fcmToken, userId]
-    )
-  }
-
-  /**
-   * Soft-delete user account (set is_active = false, clear PII)
-   * @param {string} userId
-   */
-  async deleteUser(userId) {
-    await query(
-      `UPDATE users
-       SET is_active = false,
-           name = NULL,
-           email = NULL,
-           avatar_url = NULL,
-           fcm_token = NULL,
-           updated_at = NOW()
-       WHERE id = $1`,
-      [userId]
     )
   }
 

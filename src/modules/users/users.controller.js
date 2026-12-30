@@ -1,3 +1,4 @@
+import { readVerifiedImage } from '../uploads/uploads.service.js'
 import { success, error } from '../../utils/apiResponse.js'
 
 /**
@@ -53,7 +54,13 @@ export class UsersController {
       return reply.code(400).send(error('Only JPEG, PNG, and WebP images are allowed', 'INVALID_FILE_TYPE'))
     }
 
-    const result = await this.service.uploadAvatar(request.user.id, file.file)
+    let image
+    try {
+      image = await readVerifiedImage(file.file)
+    } catch (err) {
+      return reply.code(err.statusCode || 400).send(error(err.message, 'INVALID_FILE_TYPE'))
+    }
+    const result = await this.service.uploadAvatar(request.user.id, image)
 
     return reply.code(200).send(success({ avatar_url: result.avatar_url }, 'Avatar updated'))
   }

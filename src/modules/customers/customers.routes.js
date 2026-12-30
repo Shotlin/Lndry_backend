@@ -2,8 +2,7 @@ import { success, error } from '../../utils/apiResponse.js'
 import { UsersService } from '../users/users.service.js'
 import { UsersRepository } from '../users/users.repository.js'
 import { query } from '../../config/database.js'
-import { AuthRepository } from '../auth/auth.repository.js'
-import { revokeAllRefreshTokens } from '../auth/refresh-token-store.js'
+import { AccountDeletionService } from '../admin/account-deletion/account-deletion.service.js'
 import { HelpFaqsRepository } from '../admin/help-faqs/help-faqs.repository.js'
 import { publicFaqsSchema } from '../admin/help-faqs/help-faqs.schema.js'
 import { customerAccountDeletionRoutes } from '../admin/account-deletion/account-deletion.routes.js'
@@ -69,7 +68,7 @@ export default async function customerRoutes(fastify) {
   })
 
   // POST/GET /account-deletion — customer "Delete Account" request + status.
-  // Approval is an admin decision (dashboard → Deletion Requests).
+  // Approved after 24 hours when nothing blocks it, or earlier by an admin.
   fastify.register(customerAccountDeletionRoutes, { prefix: '/account-deletion' })
 
   // GET /checkout-content — the admin-editable advance-payment / refund copy
@@ -147,14 +146,20 @@ export default async function customerRoutes(fastify) {
     preHandler: [fastify.authenticate, fastify.authorize(['CUSTOMER'])],
     schema: {
       tags: ['Customer Profile'],
-      summary: 'Anonymise and soft-delete customer account',
+      summary: 'Ask to delete the customer account (signs out everywhere)',
       security: [{ bearerAuth: [] }]
     }
   }, async (request, reply) => {
-    // UsersRepository has no deleteUser (this route used to crash with a 500). Use the same soft-delete +
-    // PII clearing as DELETE /auth/account, and end every session of the account.
-    await new AuthRepository().deleteUser(request.user.id)
-    await revokeAllRefreshTokens(request.user.id)
+    // Same process as DELETE /auth/account: a deletion request, approved after 24 hours.
+    const result = await new AccountDeletionService().deleteWithoutOtp(request.user.id, {
+      userId: request.user.id,
+      role: request.user.role,
+      ip: request.ip,
+      userAgent: request.headers['user-agent'] ?? null,
+    })
+    if (!result.success) {
+      return reply.code(result.code === 'FORBIDDEN' ? 403 : 404).send(error(result.message, result.code))
+    }
     reply.clearCookie('refreshToken', { path: '/api/v1/auth' })
     return reply.code(200).send(success(null, 'Customer account soft-deleted and anonymised successfully'))
   })

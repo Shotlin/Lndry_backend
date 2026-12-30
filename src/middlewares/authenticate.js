@@ -1,16 +1,7 @@
 /**
- * Standalone authenticate preHandler
- * Verifies JWT from Authorization header
- * Use this when you need auth outside the fastify.authenticate decorator
+ * Standalone authenticate preHandler for places that import it directly.
+ * It is the same gate as `fastify.authenticate` (see plugins/auth.plugin.js).
  */
 export async function authenticate(request, reply) {
-  try {
-    await request.jwtVerify()
-  } catch (err) {
-    reply.code(401).send({
-      success: false,
-      message: 'Unauthorized — invalid or expired token',
-      code: 'UNAUTHORIZED',
-    })
-  }
+  return request.server.authenticate(request, reply)
 }

@@ -39,7 +39,8 @@ import adminRazorpaySettingsRoutes from './razorpay-settings/razorpay-settings.r
 import adminTwoFactorSettingsRoutes from './two-factor-settings/two-factor-settings.routes.js'
 import adminReconciliationProblemTypesRoutes from './reconciliation-problem-types/reconciliation-problem-types.routes.js'
 import adminHelpFaqsRoutes from './help-faqs/help-faqs.routes.js'
-import adminAccountDeletionRoutes from './account-deletion/account-deletion.routes.js'
+import adminAccountDeletionRoutes, { accountDeletionCancelRoutes } from './account-deletion/account-deletion.routes.js'
+import adminPrivacyRoutes from '../privacy/privacy.admin.routes.js'
 import { adminInvoicesRoutes } from '../invoices/invoices.routes.js'
 import adminAssistedBookingRoutes from './assisted-booking/assisted-booking.routes.js'
 import adminServiceSpeedsRoutes from '../service-speeds/admin-service-speeds.routes.js'
@@ -141,6 +142,8 @@ export default async function adminRoutes(fastify) {
   fastify.register(adminReconciliationProblemTypesRoutes, { prefix: '/reconciliation-problem-types' })
   fastify.register(adminHelpFaqsRoutes, { prefix: '/help-faqs' })
   fastify.register(adminAccountDeletionRoutes, { prefix: '/account-deletion-requests' })
+  fastify.register(accountDeletionCancelRoutes, { prefix: '/account-deletion' })
+  fastify.register(adminPrivacyRoutes, { prefix: '/privacy' })
   fastify.register(adminInvoicesRoutes, { prefix: '/invoices' })
   fastify.register(adminAssistedBookingRoutes, { prefix: '/assisted-booking' })
   fastify.register(adminServiceSpeedsRoutes, { prefix: '/service-speeds' })

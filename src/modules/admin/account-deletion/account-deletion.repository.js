@@ -1,5 +1,45 @@
 import { query, getClient } from '../../../config/database.js'
 import { ACTIVE_ORDER_STATUSES } from '../../../constants/orderStatus.js'
+import { findDeletionBlockers, findSoleOwnedVendorIds } from './account-deletion.blockers.js'
+import { eraseUserData } from './account-deletion.erase.js'
+
+const RETURNING = `id, user_id, status, reason, requested_at, reviewed_at, review_note,
+                   scheduled_deletion_at, completed_at, cancelled_at, source`
+
+/**
+ * Laundry staff created with a password also carry role ADMIN (see
+ * utils/session-guard.js); only an ADMIN that is on no shop roster, or has a
+ * platform role, runs the platform.
+ */
+export const isPlatformAdmin = (user) => Boolean(user?.platform_role) || (user?.role === 'ADMIN' && !user?.is_shop_account)
+
+const SHOP_ACCOUNT = 'EXISTS (SELECT 1 FROM vendor_employees e WHERE e.user_id = users.id) AS is_shop_account'
+
+async function inTransaction(fn) {
+  const client = await getClient()
+  try {
+    await client.query('BEGIN')
+    const out = await fn(client)
+    await client.query(out?.code ? 'ROLLBACK' : 'COMMIT')
+    return out
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {})
+    throw err
+  } finally {
+    client.release()
+  }
+}
+
+/** Ends every signed-in session and push registration of the user (inside a transaction). */
+async function signOut(client, userId) {
+  await client.query(
+    `UPDATE users SET session_version = COALESCE(session_version, 1) + 1, fcm_token = NULL, updated_at = NOW()
+      WHERE id = $1`,
+    [userId]
+  )
+  await client.query('DELETE FROM fcm_tokens WHERE user_id = $1', [userId])
+  await client.query('DELETE FROM devices WHERE user_id = $1', [userId])
+}
 
 // Requests store their own name/phone snapshot (scrubbed on completion), so the
 // admin list never needs to read the live — possibly anonymized — user row.
@@ -23,8 +63,7 @@ export class AccountDeletionRepository {
   /** The customer's live (PENDING/APPROVED) request, else their most recent one. */
   async findCurrentForUser(userId) {
     const { rows } = await query(
-      `SELECT id, user_id, status, reason, requested_at, reviewed_at, review_note,
-              scheduled_deletion_at, completed_at
+      `SELECT ${RETURNING}
          FROM account_deletion_requests
         WHERE user_id = $1
         ORDER BY (status IN ('PENDING','APPROVED')) DESC, requested_at DESC
@@ -47,7 +86,8 @@ export class AccountDeletionRepository {
 
   async findUser(userId) {
     const { rows } = await query(
-      `SELECT id, name, phone, role, is_active FROM users WHERE id = $1`,
+      `SELECT id, name, phone, role, platform_role, is_active, anonymized_at, deletion_scheduled_at, ${SHOP_ACCOUNT}
+         FROM users WHERE id = $1`,
       [userId]
     )
     return rows[0] || null
@@ -103,89 +143,141 @@ export class AccountDeletionRepository {
   }
 
   /**
-   * Approve: deactivate the account now and start the grace period.
-   * Returns { code } on a business-rule refusal, { request } on success.
+   * Closes the account now and starts the grace period: no login, every session
+   * ended, own laundry hidden. Everything changed here is noted on the request
+   * so that `cancel` can put it back.
+   *
+   * With `requestId` only that still-PENDING request is scheduled (admin approval
+   * and the worker); otherwise the user's open request is used or created.
    */
-  async approve(id, { adminId, note, graceDays }) {
-    const client = await getClient()
-    try {
-      await client.query('BEGIN')
-      const { rows } = await client.query(
-        `SELECT id, user_id, status FROM account_deletion_requests WHERE id = $1 FOR UPDATE`,
-        [id]
-      )
-      const req = rows[0]
-      if (!req) {
-        await client.query('ROLLBACK')
-        return { code: 'NOT_FOUND' }
+  async schedule({ userId, requestId = null, graceDays, source = 'APP', reason = null, adminId = null, note = null }) {
+    return inTransaction(async (client) => {
+      if (requestId) {
+        const { rows } = await client.query(
+          'SELECT user_id, status FROM account_deletion_requests WHERE id = $1 FOR UPDATE', [requestId])
+        if (!rows[0]) return { code: 'NOT_FOUND' }
+        if (rows[0].status !== 'PENDING') return { code: 'INVALID_STATE', status: rows[0].status }
+        userId = rows[0].user_id
       }
-      if (req.status !== 'PENDING') {
-        await client.query('ROLLBACK')
-        return { code: 'INVALID_STATE', status: req.status }
-      }
+      const { rows: [user] } = await client.query(
+        `SELECT id, name, phone, role, platform_role, is_active, anonymized_at, ${SHOP_ACCOUNT}
+           FROM users WHERE id = $1 FOR UPDATE`,
+        [userId])
+      if (!user || user.anonymized_at) return { code: 'NOT_FOUND' }
+      if (isPlatformAdmin(user)) return { code: 'ADMIN_ACCOUNT' }
 
-      await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [req.user_id])
+      const { rows: [open] } = await client.query(
+        `SELECT ${RETURNING} FROM account_deletion_requests
+          WHERE user_id = $1 AND status IN ('PENDING','APPROVED') FOR UPDATE`,
+        [userId])
+      // Asking twice changes nothing: the first date stands.
+      if (open?.status === 'APPROVED') return { request: this._formatCustomer(open), userId, already: true }
 
-      // Deactivating an account mid-order would strand the pickup/delivery.
-      const { rows: orderRows } = await client.query(
-        `SELECT COUNT(*)::int AS n FROM orders
-          WHERE user_id = $1 AND status::text = ANY($2::text[])`,
-        [req.user_id, ACTIVE_ORDER_STATUSES]
-      )
-      if (orderRows[0].n > 0) {
-        await client.query('ROLLBACK')
-        return { code: 'ACTIVE_ORDERS_EXIST', count: orderRows[0].n }
-      }
+      const blockers = await findDeletionBlockers(client, userId)
+      if (blockers.length) return { code: 'DELETION_BLOCKED', blockers }
 
-      // The same phone can also be a vendor employee/captain login; scrubbing
-      // the phone would silently lock them out of that role.
-      const { rows: staffRows } = await client.query(
-        `SELECT COUNT(*)::int AS n FROM vendor_employees
-          WHERE user_id = $1 AND is_active = true AND deleted_at IS NULL`,
-        [req.user_id]
-      )
-      if (staffRows[0].n > 0) {
-        await client.query('ROLLBACK')
-        return { code: 'HAS_STAFF_ROLE' }
-      }
+      const vendorIds = await findSoleOwnedVendorIds(client, userId)
+      const { rows: vendors } = await client.query(
+        `SELECT id, status, is_active, is_open, marketplace_published FROM vendors
+          WHERE id = ANY($1::uuid[]) FOR UPDATE`,
+        [vendorIds])
+      const { rows: [rider] } = await client.query('SELECT is_online FROM rider_profiles WHERE user_id = $1', [userId])
+      const restore = { isActive: user.is_active, riderOnline: rider?.is_online ?? null, vendors }
 
-      const { rows: updated } = await client.query(
+      const id = open?.id ?? (await client.query(
+        `INSERT INTO account_deletion_requests (user_id, reason, customer_name, customer_phone, source)
+         VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+        [userId, reason, user.name, user.phone, source])).rows[0].id
+
+      const { rows: [updated] } = await client.query(
         `UPDATE account_deletion_requests
-            SET status = 'APPROVED',
-                reviewed_at = NOW(),
-                reviewed_by = $2,
-                review_note = $3,
-                scheduled_deletion_at = NOW() + ($4 || ' days')::interval,
-                updated_at = NOW()
+            SET status = 'APPROVED', reviewed_at = NOW(), reviewed_by = $2, review_note = $3,
+                reason = COALESCE($6, reason),
+                scheduled_deletion_at = NOW() + make_interval(days => $4), restore_state = $5, updated_at = NOW()
           WHERE id = $1
-          RETURNING id, user_id, status, reason, requested_at, reviewed_at, review_note,
-                    scheduled_deletion_at, completed_at`,
-        [id, adminId, note ?? null, String(graceDays)]
-      )
+          RETURNING ${RETURNING}`,
+        [id, adminId, note, graceDays, JSON.stringify(restore), reason])
 
-      // Deactivate now: is_active=false blocks login/OTP; bumping
-      // session_version makes every existing access token fail the auth gate.
       await client.query(
-        `UPDATE users
-            SET is_active = false,
-                deletion_scheduled_at = $2,
-                session_version = COALESCE(session_version, 1) + 1,
-                fcm_token = NULL,
-                updated_at = NOW()
-          WHERE id = $1`,
-        [req.user_id, updated[0].scheduled_deletion_at]
-      )
-      await client.query('DELETE FROM fcm_tokens WHERE user_id = $1', [req.user_id])
-      await client.query('DELETE FROM devices WHERE user_id = $1', [req.user_id])
+        'UPDATE users SET is_active = false, deletion_scheduled_at = $2 WHERE id = $1',
+        [userId, updated.scheduled_deletion_at])
+      await signOut(client, userId)
+      await client.query('UPDATE rider_profiles SET is_online = false WHERE user_id = $1', [userId])
+      if (vendorIds.length) {
+        await client.query(
+          `UPDATE vendors SET is_active = false, is_open = false, marketplace_published = false, updated_at = NOW()
+            WHERE id = ANY($1::uuid[])`,
+          [vendorIds])
+      }
+      return { request: this._formatCustomer(updated), userId }
+    })
+  }
 
-      await client.query('COMMIT')
-      return { request: this._formatCustomer(updated[0]), userId: req.user_id }
-    } catch (err) {
-      await client.query('ROLLBACK').catch(() => {})
-      throw err
-    } finally {
-      client.release()
-    }
+  /** Stops an open request and puts back what scheduling changed. */
+  async cancel({ userId = null, requestId = null, cancelledBy = null }) {
+    return inTransaction(async (client) => {
+      const { rows: [req] } = await client.query(
+        `SELECT id, user_id, status, restore_state FROM account_deletion_requests
+          WHERE ${requestId ? 'id = $1' : "user_id = $1 AND status IN ('PENDING','APPROVED')"}
+          FOR UPDATE`,
+        [requestId ?? userId])
+      if (!req) return { code: 'NOT_FOUND' }
+      if (!['PENDING', 'APPROVED'].includes(req.status)) return { code: 'INVALID_STATE', status: req.status }
+
+      if (req.status === 'APPROVED') {
+        const restore = req.restore_state ?? {}
+        await client.query(
+          `UPDATE users SET is_active = $2, deletion_scheduled_at = NULL, updated_at = NOW()
+            WHERE id = $1 AND anonymized_at IS NULL`,
+          [req.user_id, restore.isActive ?? true])
+        if (restore.riderOnline) {
+          await client.query('UPDATE rider_profiles SET is_online = true WHERE user_id = $1', [req.user_id])
+        }
+        for (const v of restore.vendors ?? []) {
+          // Only undo our own hiding: a shop an admin changed meanwhile stays as the admin left it.
+          await client.query(
+            `UPDATE vendors SET is_active = $3, is_open = $4, marketplace_published = $5, updated_at = NOW()
+              WHERE id = $1 AND status = $2 AND deleted_at IS NULL
+                AND is_active = false AND is_open = false AND marketplace_published = false`,
+            [v.id, v.status, v.is_active, v.is_open, v.marketplace_published])
+        }
+      }
+
+      const { rows: [updated] } = await client.query(
+        `UPDATE account_deletion_requests
+            SET status = 'REJECTED', cancelled_at = NOW(), cancelled_by = $2, restore_state = NULL, updated_at = NOW()
+          WHERE id = $1 RETURNING ${RETURNING}`,
+        [req.id, cancelledBy])
+      return { request: this._formatCustomer(updated), userId: req.user_id }
+    })
+  }
+
+  /** Old apps ask without an OTP: keep a PENDING request and sign the account out. */
+  async requestAndSignOut(userId) {
+    return inTransaction(async (client) => {
+      const { rows: [user] } = await client.query(
+        `SELECT name, phone, role, platform_role, ${SHOP_ACCOUNT} FROM users WHERE id = $1 FOR UPDATE`, [userId])
+      if (!user) return { code: 'NOT_FOUND' }
+      if (isPlatformAdmin(user)) return { code: 'ADMIN_ACCOUNT' }
+      await client.query(
+        `INSERT INTO account_deletion_requests (user_id, customer_name, customer_phone, source)
+         SELECT $1::uuid, $2::varchar, $3::varchar, 'LEGACY'
+          WHERE NOT EXISTS (SELECT 1 FROM account_deletion_requests
+                             WHERE user_id = $1::uuid AND status IN ('PENDING','APPROVED'))`,
+        [userId, user.name, user.phone])
+      await signOut(client, userId)
+      return { userId }
+    })
+  }
+
+  /** Requests made without an OTP that are old enough for the worker to approve. */
+  async listStalePending(hours, limit = 500) {
+    const { rows } = await query(
+      `SELECT id FROM account_deletion_requests
+        WHERE status = 'PENDING' AND requested_at <= NOW() - make_interval(hours => $1)
+        ORDER BY requested_at LIMIT $2`,
+      [hours, limit])
+    return rows.map((r) => r.id)
   }
 
   async reject(id, { adminId, note }) {
@@ -209,74 +301,64 @@ export class AccountDeletionRepository {
   }
 
   /**
-   * Worker step: anonymize one approved request whose grace period is over.
-   * Locks with SKIP LOCKED so several worker instances never collide.
-   * Returns the anonymized user id, or null if nothing was due.
+   * Worker step: erase one request whose grace period is over, in one
+   * transaction. SKIP LOCKED so several workers never collide. Returns null when
+   * nothing is due; `blocked` when something new must finish first.
    */
-  async anonymizeNextDue() {
+  async anonymizeNextDue(skipIds = []) {
     const client = await getClient()
+    let requestId = null
     try {
       await client.query('BEGIN')
-      const { rows } = await client.query(
+      const { rows: [req] } = await client.query(
         `SELECT id, user_id FROM account_deletion_requests
-          WHERE status = 'APPROVED' AND scheduled_deletion_at <= NOW()
-          ORDER BY scheduled_deletion_at ASC
-          LIMIT 1
-          FOR UPDATE SKIP LOCKED`
-      )
-      const req = rows[0]
+          WHERE status = 'APPROVED' AND scheduled_deletion_at <= NOW() AND id <> ALL($1::uuid[])
+          ORDER BY scheduled_deletion_at ASC LIMIT 1
+          FOR UPDATE SKIP LOCKED`,
+        [skipIds])
       if (!req) {
         await client.query('ROLLBACK')
         return null
       }
+      requestId = req.id
+      await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [req.user_id])
+      // e.g. a counter order or a payout that appeared during the 30 days.
+      const blockers = await findDeletionBlockers(client, req.user_id)
+      if (blockers.length) {
+        await client.query('ROLLBACK')
+        return { requestId: req.id, userId: req.user_id, blocked: blockers.map((b) => b.code) }
+      }
 
-      // Keeps the row (orders/payments/invoices point at it) but removes every
-      // personal identifier. The tombstone phone keeps the UNIQUE column
-      // satisfied and can never match a real number, so the person can sign up
-      // fresh with the same phone later.
-      await client.query(
-        `UPDATE users
-            SET phone = 'del_' || substr(replace(id::text, '-', ''), 1, 11),
-                email = NULL,
-                name = 'Deleted User',
-                avatar_url = NULL,
-                birthday = NULL,
-                fcm_token = NULL,
-                referral_code = NULL,
-                last_location = NULL,
-                location_updated_at = NULL,
-                is_active = false,
-                anonymized_at = NOW(),
-                session_version = COALESCE(session_version, 1) + 1,
-                updated_at = NOW()
-          WHERE id = $1`,
-        [req.user_id]
-      )
-      await client.query('DELETE FROM addresses WHERE user_id = $1', [req.user_id])
-      await client.query('DELETE FROM fcm_tokens WHERE user_id = $1', [req.user_id])
-      await client.query('DELETE FROM devices WHERE user_id = $1', [req.user_id])
-      await client.query('DELETE FROM notifications WHERE user_id = $1', [req.user_id])
-      await client.query('DELETE FROM wishlist WHERE user_id = $1', [req.user_id])
-
+      const { files } = await eraseUserData(client, req.user_id)
       await client.query(
         `UPDATE account_deletion_requests
-            SET status = 'COMPLETED',
-                completed_at = NOW(),
-                customer_name = NULL,
+            SET status = 'COMPLETED', completed_at = NOW(), customer_name = NULL, reason = NULL, review_note = NULL,
                 customer_phone = CASE WHEN customer_phone IS NULL THEN NULL
                                       ELSE '••••••' || right(customer_phone, 4) END,
-                updated_at = NOW()
+                restore_state = NULL, pending_files = $2, updated_at = NOW()
           WHERE id = $1`,
-        [req.id]
-      )
+        [req.id, files.length ? JSON.stringify(files) : null])
       await client.query('COMMIT')
-      return { requestId: req.id, userId: req.user_id }
+      return { requestId: req.id, userId: req.user_id, files }
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {})
-      throw err
+      throw Object.assign(err, { requestId })
     } finally {
       client.release()
     }
+  }
+
+  async setPendingFiles(requestId, files) {
+    await query('UPDATE account_deletion_requests SET pending_files = $2 WHERE id = $1',
+      [requestId, files.length ? JSON.stringify(files) : null])
+  }
+
+  async listPendingFiles(limit = 50) {
+    const { rows } = await query(
+      `SELECT id, pending_files FROM account_deletion_requests WHERE pending_files IS NOT NULL
+        ORDER BY completed_at LIMIT $1`,
+      [limit])
+    return rows
   }
 
   _formatCustomer(row) {
@@ -289,6 +371,7 @@ export class AccountDeletionRepository {
       reviewNote: row.review_note,
       scheduledDeletionAt: row.scheduled_deletion_at,
       completedAt: row.completed_at,
+      cancelledAt: row.cancelled_at ?? null,
     }
   }
 

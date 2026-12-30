@@ -135,6 +135,19 @@ export const verify2faSchema = {
   },
 }
 
+export const secondFactorSchema = {
+  tags: ['Admin Auth'],
+  summary: 'Confirm with an authenticator code or a recovery code',
+  body: {
+    type: 'object',
+    required: ['code'],
+    additionalProperties: false,
+    properties: {
+      code: { type: 'string', minLength: 6, maxLength: 8 },
+    },
+  },
+}
+
 export const enable2faSchema = {
   tags: ['Admin Auth'],
   summary: 'Verify and enable TOTP 2FA',

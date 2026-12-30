@@ -2,6 +2,7 @@ import { AdminRidersController } from './riders.controller.js'
 import {
   listRidersSchema, riderIdSchema, riderEarningsSchema,
   createPayoutSchema, toggleSuspendSchema, approveRiderSchema, updateCommissionSchema, verifyDocumentSchema,
+  documentFileSchema,
 } from './riders.schema.js'
 import { requirePermission } from '../../../middlewares/permission-check.js'
 
@@ -28,6 +29,7 @@ export default async function adminRiderRoutes(fastify) {
   fastify.put('/:id/approve', { schema: approveRiderSchema }, ctrl.approveRider)
   fastify.put('/:id/commission', { schema: updateCommissionSchema }, ctrl.updateCommission)
   fastify.get('/:id/documents', { schema: riderIdSchema }, ctrl.getDocuments)
+  fastify.get('/:id/documents/:documentId/file', { schema: documentFileSchema }, ctrl.getDocumentFile)
   fastify.put('/:id/documents/:documentId/verify', { schema: verifyDocumentSchema }, ctrl.verifyDocument)
 
   // Task 12.4: POST /api/v1/admin/riders/:riderId/approve — requires riders.approve

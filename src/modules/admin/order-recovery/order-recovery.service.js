@@ -1,4 +1,5 @@
 import { OrderRecoveryRepository } from './order-recovery.repository.js'
+import { hasWithdrawnMarketing, MARKETING_OFF_MESSAGE } from '../../privacy/marketing.js'
 import { NotificationsRepository } from '../../notifications/notifications.repository.js'
 import { NotificationsService } from '../../notifications/notifications.service.js'
 import { CouponsRepository } from '../../coupons/coupons.repository.js'
@@ -39,6 +40,11 @@ export class OrderRecoveryService {
     const draft = await this.repo.findById(id)
     if (!draft) {
       return { success: false, message: 'Incomplete order not found', code: 'NOT_FOUND' }
+    }
+
+    // A cart reminder is promotional.
+    if (await hasWithdrawnMarketing(draft.user.id)) {
+      return { success: false, message: MARKETING_OFF_MESSAGE, code: 'MARKETING_OPTED_OUT' }
     }
 
     const notifService = new NotificationsService(new NotificationsRepository(), fastify)

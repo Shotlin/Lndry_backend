@@ -1,11 +1,55 @@
+import crypto from 'node:crypto'
 import { redis } from '../../../config/redis.js'
-import { revokeAllRefreshTokens } from '../../auth/refresh-token-store.js'
+import { query } from '../../../config/database.js'
+import { endAllSessions } from '../../../utils/session-guard.js'
 import { logger } from '../../../config/logger.js'
 import { emit as emitAudit } from '../../../utils/audit-log.js'
-import { AccountDeletionRepository } from './account-deletion.repository.js'
+import { AccountDeletionRepository, isPlatformAdmin } from './account-deletion.repository.js'
+import { findDeletionBlockers } from './account-deletion.blockers.js'
 
 /** Days between admin approval and the permanent anonymization. */
 export const ACCOUNT_DELETION_GRACE_DAYS = 30
+
+/** Wrong or right, this many web attempts per phone number in an hour. */
+const WEB_ATTEMPTS_PER_PHONE = 5
+
+const last10 = (phone) => `${phone || ''}`.replace(/\D/g, '').slice(-10)
+
+const ADMIN_REFUSAL = {
+  success: false, code: 'FORBIDDEN', message: 'Admin accounts are removed by another administrator, not from here.',
+}
+
+function record(action, requestId, actor, after) {
+  emitAudit(action, {
+    actor_user_id: actor?.userId ?? null,
+    actor_role: actor?.role ?? null,
+    target_type: 'account_deletion_request',
+    target_id: requestId,
+    before: null,
+    after,
+    ip_address: actor?.ip ?? null,
+    user_agent: actor?.userAgent ?? null,
+  })
+}
+
+/** Access tokens, refresh tokens and live connections of the account. */
+export async function endSessions(userId) {
+  try {
+    await endAllSessions(userId)
+  } catch (err) {
+    logger.warn({ err: err.message, userId }, 'Session cleanup failed during account deletion')
+  }
+}
+
+/** The same OTP check as login (attempts and locks included), without signing in. */
+async function confirmPhoneOtp(phone, challengeId, otp) {
+  const { AuthService } = await import('../../auth/auth.service.js')
+  const { AuthRepository } = await import('../../auth/auth.repository.js')
+  // The challenge is stored under the number as it was typed when the code was requested.
+  const { rows } = await query('SELECT phone FROM otp_challenges WHERE id = $1', [challengeId])
+  const typed = rows[0] && last10(rows[0].phone) === last10(phone) ? rows[0].phone : phone
+  return new AuthService(new AuthRepository()).confirmOtp(typed, challengeId, otp)
+}
 
 
 export class AccountDeletionService {
@@ -59,8 +103,100 @@ export class AccountDeletionService {
     }
   }
 
-  getMyRequest(userId) {
-    return this.repo.findCurrentForUser(userId)
+  async getMyRequest(userId) {
+    const current = await this.repo.findCurrentForUser(userId)
+    return current?.cancelledAt ? null : current
+  }
+
+  /** State for the Privacy Centre, with what still has to finish. */
+  async getStatus(userId) {
+    const current = await this.getMyRequest(userId)
+    const status = { PENDING: 'PENDING', APPROVED: 'SCHEDULED', REJECTED: 'REJECTED', COMPLETED: 'COMPLETED' }[current?.status] ?? 'NONE'
+    return {
+      status,
+      requested_at: current?.requestedAt ?? null,
+      scheduled_deletion_at: current?.scheduledDeletionAt ?? null,
+      blockers: await findDeletionBlockers({ query }, userId),
+    }
+  }
+
+  /** The signed-in person confirms with an OTP sent to their own number. */
+  async deleteWithOtp(userId, { challenge_id: challengeId, otp, reason }, actor) {
+    const user = await this.repo.findUser(userId)
+    if (!user || user.anonymized_at) return { success: false, code: 'NOT_FOUND', message: 'Account not found' }
+    if (isPlatformAdmin(user)) return ADMIN_REFUSAL
+    // Checked first so that a blocked request does not use up the code.
+    const blockers = await findDeletionBlockers({ query }, userId)
+    if (blockers.length) return this._blocked(blockers)
+    const checked = await confirmPhoneOtp(user.phone, challengeId, otp)
+    if (!checked.success) return { success: false, code: 'INVALID_OTP', message: checked.message }
+    return this._scheduleNow(userId, { reason, source: 'APP' }, actor)
+  }
+
+  /**
+   * The website form, no sign-in. Nothing about any account is said until the
+   * OTP is right, and no account is ever created.
+   */
+  async deleteFromWeb({ phone, challenge_id: challengeId, otp, reason }, actor) {
+    const key = `privacy:web-deletion:${crypto.createHash('sha256').update(last10(phone)).digest('hex')}`
+    const [[, attempts]] = await redis.multi().incr(key).expire(key, 3600, 'NX').exec()
+    if (attempts > WEB_ATTEMPTS_PER_PHONE) {
+      return { success: false, code: 'RATE_LIMIT_EXCEEDED', message: 'Too many attempts. Please try again in an hour.' }
+    }
+    const checked = await confirmPhoneOtp(phone, challengeId, otp)
+    if (!checked.success) return { success: false, code: 'INVALID_OTP', message: checked.message }
+
+    const { AuthRepository } = await import('../../auth/auth.repository.js')
+    const user = await new AuthRepository().findByPhone(phone)
+    if (!user) return { success: false, code: 'ACCOUNT_NOT_FOUND', message: 'There is no LNDRY account for this number.' }
+    return this._scheduleNow(user.id, { reason, source: 'WEB' }, { ...actor, userId: user.id, role: user.role })
+  }
+
+  async _scheduleNow(userId, { reason, source }, actor) {
+    const result = await this.repo.schedule({
+      userId, source, reason: reason?.trim() || null, graceDays: ACCOUNT_DELETION_GRACE_DAYS,
+    })
+    if (result.code === 'ADMIN_ACCOUNT') return ADMIN_REFUSAL
+    if (result.code === 'DELETION_BLOCKED') return this._blocked(result.blockers)
+    if (result.code) return { success: false, code: result.code, message: 'Account not found' }
+    if (!result.already) {
+      await endSessions(userId)
+      record('account_deletion_scheduled', result.request.id, actor, { status: 'APPROVED', source })
+    }
+    return { success: true, data: { status: 'SCHEDULED', scheduled_deletion_at: result.request.scheduledDeletionAt } }
+  }
+
+  _blocked(blockers) {
+    return { success: false, code: 'DELETION_BLOCKED', message: blockers[0].message, blockers }
+  }
+
+  /** `DELETE /auth/account` and `DELETE /customer/account` from installed apps. */
+  async deleteWithoutOtp(userId, actor) {
+    const result = await this.repo.requestAndSignOut(userId)
+    if (result.code === 'ADMIN_ACCOUNT') return ADMIN_REFUSAL
+    if (result.code) return { success: false, code: result.code, message: 'Account not found' }
+    await endSessions(userId)
+    record('account_deletion_requested', userId, actor, { status: 'PENDING' })
+    return { success: true }
+  }
+
+  /** Restores the account completely. Used when the person signs in again and asks to keep it. */
+  async cancelForUser(userId) {
+    const result = await this.repo.cancel({ userId, cancelledBy: userId })
+    if (result.code) return { success: false, code: result.code, message: 'No deletion is waiting for this account.' }
+    record('account_deletion_cancelled', result.request.id, { userId }, { status: 'CANCELLED' })
+    return { success: true, request: result.request }
+  }
+
+  static cancelForUser(userId) {
+    return new AccountDeletionService().cancelForUser(userId)
+  }
+
+  async cancelByAdmin(id, actor) {
+    const result = await this.repo.cancel({ requestId: id, cancelledBy: actor.userId })
+    if (result.code) return { success: false, ...this._refusal(result) }
+    record('account_deletion_cancelled', id, actor, { status: 'CANCELLED' })
+    return { success: true, request: result.request }
   }
 
   // ── Admin side ─────────────────────────────────────────────────────────────
@@ -78,20 +214,14 @@ export class AccountDeletionService {
   }
 
   async approve(id, note, actor) {
-    const result = await this.repo.approve(id, {
+    const result = await this.repo.schedule({
+      requestId: id,
       adminId: actor.userId,
       note: note?.trim() || null,
       graceDays: ACCOUNT_DELETION_GRACE_DAYS,
     })
     if (result.code) return { success: false, ...this._refusal(result) }
-
-    // Kill the refresh token so the session can't be silently renewed. Access
-    // tokens are already dead: approve() bumped users.session_version.
-    try {
-      await revokeAllRefreshTokens(result.userId)
-    } catch (err) {
-      logger.warn({ err: err.message, userId: result.userId }, 'Refresh-token cleanup failed on deletion approval')
-    }
+    await endSessions(result.userId)
 
     emitAudit('account_deletion_approved', {
       actor_user_id: actor.userId,
@@ -133,16 +263,12 @@ export class AccountDeletionService {
           code: 'INVALID_STATE',
           message: `This request has already been ${String(result.status).toLowerCase()}.`,
         }
-      case 'ACTIVE_ORDERS_EXIST':
-        return {
-          code: 'ACTIVE_ORDERS_EXIST',
-          message: `This customer has ${result.count} order(s) still in progress. Approve once they are finished, or reject the request.`,
-        }
-      case 'HAS_STAFF_ROLE':
-        return {
-          code: 'HAS_STAFF_ROLE',
-          message: 'This phone number is also an active vendor/captain login. Deleting it would lock them out of that role, so it cannot be approved here.',
-        }
+      case 'DELETION_BLOCKED':
+        return result.blockers[0].code === 'ACTIVE_ORDERS'
+          ? { code: 'ACTIVE_ORDERS_EXIST', message: 'This customer has an order still in progress. Approve once it is finished, or reject the request.' }
+          : { code: 'DELETION_BLOCKED', message: result.blockers[0].message }
+      case 'ADMIN_ACCOUNT':
+        return { code: 'FORBIDDEN', message: ADMIN_REFUSAL.message }
       default:
         return { code: 'ERROR', message: 'Could not process the request' }
     }

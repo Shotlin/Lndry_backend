@@ -1,12 +1,9 @@
-import http from 'node:http'
-import https from 'node:https'
-import fs from 'node:fs'
-import path from 'node:path'
-import crypto from 'node:crypto'
 
 import { success, error } from '../../utils/apiResponse.js'
+import { KYC_DOCUMENT_TYPES, removePrivateDocument, savePrivateDocument } from '../../utils/private-files.js'
 import { env } from '../../config/env.js'
 import { extractCloudinaryAssetInfo } from '../../config/cloudinary.js'
+import { downloadProxyCandidate, isAllowedProxyUrl, isSafeProxyType } from './uploads.proxy.js'
 
 
 /**
@@ -32,7 +29,7 @@ export class UploadsController {
       return reply.code(400).send(error('No file uploaded', 'NO_FILE'))
     }
 
-    const allowed = env.ALLOWED_IMAGE_TYPES.split(',')
+    const allowed = env.ALLOWED_IMAGE_TYPES.split(',').map((t) => t.trim())
     if (!allowed.includes(file.mimetype)) {
       return reply.code(400).send(error('Invalid file type. Allowed: JPEG, PNG, WebP', 'INVALID_FILE_TYPE'))
     }
@@ -59,7 +56,7 @@ export class UploadsController {
   async uploadMultipleImages(request, reply) {
     const parts = request.files()
     const files = []
-    const allowed = env.ALLOWED_IMAGE_TYPES.split(',')
+    const allowed = env.ALLOWED_IMAGE_TYPES.split(',').map((t) => t.trim())
 
     for await (const part of parts) {
       if (!allowed.includes(part.mimetype)) {
@@ -105,15 +102,10 @@ export class UploadsController {
       return reply.code(400).send(error('Missing "url" query parameter', 'MISSING_URL'))
     }
 
-    // Security: only proxy from Cloudinary
-    try {
-      const parsed = new URL(url)
-      if (!parsed.hostname.endsWith('cloudinary.com')) {
-        return reply.code(403).send(error('Only Cloudinary URLs are allowed', 'FORBIDDEN_DOMAIN'))
-      }
-    } catch {
-      return reply.code(400).send(error('Invalid URL', 'INVALID_URL'))
+    if (!isAllowedProxyUrl(url)) {
+      return reply.code(403).send(error('Only Cloudinary URLs are allowed', 'FORBIDDEN_DOMAIN'))
     }
+    reply.header('X-Content-Type-Options', 'nosniff')
 
     try {
       const candidates = buildProxyCandidates(url)
@@ -129,6 +121,11 @@ export class UploadsController {
 
           const contentType = response.headers['content-type'] || 'application/octet-stream'
           const buffer = response.buffer
+
+          if (!isSafeProxyType(contentType, candidateUrl)) {
+            request.log.warn({ contentType }, 'Proxy refused a content type')
+            return reply.code(415).send(error('This file type cannot be served', 'UNSUPPORTED_FILE_TYPE'))
+          }
 
           if (buffer.length === 0) {
             request.log.warn({ candidateUrl }, 'Proxy candidate returned empty body')
@@ -147,13 +144,14 @@ export class UploadsController {
             )
           }
 
-          reply
+          // Returned, so Fastify does not try to answer a second time while compression runs.
+          return reply
             .code(200)
             .header('Content-Type', contentType)
             .header('Cache-Control', 'public, max-age=86400, immutable')
             .send(buffer)
-          return
         } catch (fetchError) {
+          if (fetchError.statusCode === 413) return reply.code(413).send(error('File is too large', 'FILE_TOO_LARGE'))
           request.log.warn({ err: fetchError, candidateUrl }, 'Proxy candidate fetch failed')
           continue
         }
@@ -203,6 +201,10 @@ export class UploadsController {
     }
 
     const documentType = data.fields.document_type?.value || 'owner_identity'
+    if (!KYC_DOCUMENT_TYPES.includes(documentType)) {
+      data.file.resume()
+      return reply.code(400).send(error('Unknown document_type', 'INVALID_DOCUMENT_TYPE'))
+    }
 
     // Retrieve vendor profile for current user
     const { query } = await import('../../config/database.js')
@@ -213,40 +215,26 @@ export class UploadsController {
 
     const vendor = rows[0]
     if (!vendor) {
+      data.file.resume()
       return reply.code(404).send(error('Vendor profile not found', 'NOT_FOUND'))
     }
 
+    let fileUrl
     try {
-      const documentId = crypto.randomUUID()
-      const extension = path.extname(data.filename)
-      const filename = `${documentId}${extension}`
-      
-      const storageDir = path.join(process.cwd(), 'storage', 'documents')
-      if (!fs.existsSync(storageDir)) {
-        fs.mkdirSync(storageDir, { recursive: true })
-      }
-      
-      const filePath = path.join(storageDir, filename)
-      const writeStream = fs.createWriteStream(filePath)
-      
-      await new Promise((resolve, reject) => {
-        data.file.pipe(writeStream)
-        data.file.on('end', resolve)
-        data.file.on('error', reject)
-      })
-
-      const fileUrl = `private://documents/${filename}`
+      fileUrl = await savePrivateDocument(data.file)
       const docResult = await query(
         `INSERT INTO vendor_documents (vendor_id, document_type, file_url)
          VALUES ($1, $2, $3)
          RETURNING id`,
         [vendor.id, documentType, fileUrl]
       )
-      
+
       return reply.code(201).send(success({ document_id: docResult.rows[0].id }, 'Document uploaded successfully'))
     } catch (err) {
+      await removePrivateDocument(fileUrl)
       request.log.error({ err }, 'Private document upload failed')
-      return reply.code(500).send(error(err.message || 'Upload failed'))
+      if (err.statusCode < 500) return reply.code(err.statusCode).send(error(err.message, err.code))
+      return reply.code(500).send(error('Upload failed'))
     }
   }
 
@@ -283,22 +271,14 @@ export class UploadsController {
       // Perform deletion
       await query('DELETE FROM vendor_documents WHERE id = $1', [assetId])
       
-      // Attempt to delete physical local file if it's local
-      if (doc.file_url.startsWith('private://')) {
-        const filename = doc.file_url.replace('private://documents/', '')
-        const filePath = path.join(process.cwd(), 'storage', 'documents', filename)
-        try {
-          if (fs.existsSync(filePath)) {
-            fs.unlinkSync(filePath)
-          }
-        } catch (err) {
-          request.log.warn({ err }, 'Failed to delete physical file from disk')
-        }
-      }
+      await removePrivateDocument(doc.file_url)
 
       return reply.send(success(null, 'Private document deleted successfully'))
     } else {
-      // Cloudinary image deletion
+      // Cloudinary / local image deletion: platform admin only
+      if (request.user.role !== 'ADMIN') {
+        return reply.code(403).send(error('Forbidden', 'FORBIDDEN'))
+      }
       const result = await this.service.deleteImage(assetId)
       if (!result.success) {
         return reply.code(400).send(error('Failed to delete image'))
@@ -328,63 +308,4 @@ function buildProxyCandidates(rawUrl) {
   }
 
   return Array.from(candidates)
-}
-
-function downloadProxyCandidate(rawUrl, redirectCount = 0) {
-  return new Promise((resolve, reject) => {
-    let parsed
-    try {
-      parsed = new URL(rawUrl)
-    } catch (error) {
-      reject(error)
-      return
-    }
-
-    const client = parsed.protocol === 'http:' ? http : https
-    const request = client.get(
-      parsed,
-      {
-        headers: {
-          'User-Agent': 'LNDRYProxy/1.0',
-        },
-      },
-      (response) => {
-        const statusCode = response.statusCode ?? 0
-        const location = response.headers.location
-
-        if (statusCode >= 300 && statusCode < 400 && location) {
-          response.resume()
-          if (redirectCount >= 5) {
-            reject(new Error(`Too many redirects while fetching ${rawUrl}`))
-            return
-          }
-
-          const nextUrl = new URL(location, parsed).toString()
-          downloadProxyCandidate(nextUrl, redirectCount + 1)
-            .then(resolve)
-            .catch(reject)
-          return
-        }
-
-        const chunks = []
-        response.on('data', (chunk) => {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
-        })
-        response.on('end', () => {
-          resolve({
-            statusCode,
-            headers: response.headers,
-            buffer: Buffer.concat(chunks),
-          })
-        })
-        response.on('error', reject)
-      }
-    )
-
-    request.setTimeout(8000, () => {
-      request.destroy(new Error(`Timed out while fetching ${rawUrl}`))
-    })
-
-    request.on('error', reject)
-  })
 }

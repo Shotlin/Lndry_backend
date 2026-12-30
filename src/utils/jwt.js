@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import jwt from 'jsonwebtoken'
 import { env } from '../config/env.js'
 
@@ -10,6 +11,7 @@ import { env } from '../config/env.js'
 export function signAccessToken(payload, options = {}) {
   return jwt.sign(payload, env.JWT_ACCESS_SECRET, {
     expiresIn: options.expiresIn || env.JWT_ACCESS_EXPIRY,
+    jwtid: crypto.randomUUID(),
   })
 }
 
@@ -21,6 +23,7 @@ export function signAccessToken(payload, options = {}) {
 export function signRefreshToken(payload) {
   return jwt.sign(payload, env.JWT_REFRESH_SECRET, {
     expiresIn: env.JWT_REFRESH_EXPIRY,
+    jwtid: crypto.randomUUID(),
   })
 }
 

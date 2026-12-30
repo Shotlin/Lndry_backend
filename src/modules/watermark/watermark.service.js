@@ -1,8 +1,10 @@
 import sharp from 'sharp'
 import axios from 'axios'
-import fs from 'node:fs'
-import path from 'node:path'
 import { logger } from '../../config/logger.js'
+import { readPrivateDocument } from '../../utils/private-files.js'
+
+const XML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }
+const escapeXml = (value) => String(value).replace(/[&<>"']/g, (c) => XML_ESCAPES[c])
 
 export class WatermarkService {
   /**
@@ -65,7 +67,7 @@ export class WatermarkService {
               dominant-baseline: middle;
             }
           </style>
-          <text x="${x}" y="${y}" class="wm-text" transform="rotate(${angle} ${x} ${y})">${text}</text>
+          <text x="${x}" y="${y}" class="wm-text" transform="rotate(${angle} ${x} ${y})">${escapeXml(text)}</text>
         </svg>
       `
 
@@ -101,20 +103,8 @@ export class WatermarkService {
         buffer = Buffer.from(response.data)
         contentType = response.headers['content-type'] || 'image/jpeg'
       } else {
-        let localPath = fileUrl
-        if (fileUrl.startsWith('private://')) {
-          const parts = fileUrl.replace('private://', '').split('/')
-          const filename = parts[parts.length - 1]
-          localPath = path.join(process.cwd(), 'storage', 'documents', filename)
-        }
-        buffer = await fs.promises.readFile(localPath)
-        if (localPath.endsWith('.pdf')) {
-          contentType = 'application/pdf'
-        } else if (localPath.endsWith('.png')) {
-          contentType = 'image/png'
-        } else if (localPath.endsWith('.webp')) {
-          contentType = 'image/webp'
-        }
+        // Private documents are decrypted here; the type comes from the file content.
+        ({ buffer, contentType } = await readPrivateDocument(fileUrl))
       }
 
       // Only apply Sharp watermark if it's an image

@@ -1,5 +1,6 @@
 import { UploadsController } from './uploads.controller.js'
 import { UploadsService } from './uploads.service.js'
+import { userRateLimit } from '../../middlewares/userRateLimit.js'
 
 /**
  * Uploads routes plugin
@@ -17,7 +18,7 @@ export default async function uploadsRoutes(fastify) {
       security: [{ bearerAuth: [] }],
       consumes: ['multipart/form-data'],
     },
-    preHandler: [fastify.authenticate],
+    preHandler: [fastify.authenticate, userRateLimit({ name: 'upload-image', max: 30, windowSeconds: 60 })],
   }, controller.uploadImage.bind(controller))
 
   // POST /images — Upload multiple images [ADMIN]
@@ -54,6 +55,8 @@ export default async function uploadsRoutes(fastify) {
 
   // GET /proxy — Proxy a Cloudinary file for mobile clients
   fastify.get('/proxy', {
+    // Public, so limited per IP; generous because carriers share addresses.
+    config: { rateLimit: { max: 300, timeWindow: '1 minute' } },
     schema: {
       tags: ['Uploads'],
       summary: 'Proxy a Cloudinary file download',

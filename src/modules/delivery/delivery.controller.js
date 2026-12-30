@@ -1,4 +1,10 @@
 import { success, error } from '../../utils/apiResponse.js'
+import { isPrivateUrl, privateRouteUrl, sendPrivateFile } from '../../utils/private-files.js'
+
+/** Private documents are linked through the authenticated file route; other stored addresses are returned as they are. */
+const documentUrl = (doc) => isPrivateUrl(doc.doc_url)
+  ? privateRouteUrl(`/api/v1/delivery/documents/${doc.id}/file`)
+  : doc.doc_url
 
 /**
  * Delivery controller — handles delivery operations
@@ -25,7 +31,8 @@ export class DeliveryController {
     const formattedDocs = docs.documents.map(doc => ({
       ...doc,
       type: doc.doc_type,
-      url: doc.doc_url,
+      doc_url: documentUrl(doc),
+      url: documentUrl(doc),
       status: doc.verified ? 'APPROVED' : (doc.verified_at != null ? 'REJECTED' : 'PENDING')
     }))
 
@@ -59,14 +66,30 @@ export class DeliveryController {
       const formattedDoc = {
         ...doc,
         type: doc.doc_type,
-        url: doc.doc_url,
+        doc_url: documentUrl(doc),
+        url: documentUrl(doc),
         status: doc.verified ? 'APPROVED' : (doc.verified_at != null ? 'REJECTED' : 'PENDING')
       }
 
       return reply.code(200).send(success({ document: formattedDoc, ...formattedDoc }, 'Document uploaded'))
     } catch (err) {
       request.log.error({ err }, 'Document upload failed')
-      return reply.code(400).send(error(err.message || 'Failed to upload document', 'UPLOAD_FAILED'))
+      if (err.statusCode === 413) return reply.code(413).send(error(err.message, 'FILE_TOO_LARGE'))
+      const message = err.statusCode === 400 ? err.message : 'Failed to upload document'
+      return reply.code(400).send(error(message, 'UPLOAD_FAILED'))
+    }
+  }
+
+  /**
+   * GET /documents/:documentId/file — the captain's own document
+   */
+  async getDocumentFile(request, reply) {
+    try {
+      const file = await this.service.readDocumentFile(request.user.id, request.params.documentId)
+      return sendPrivateFile(reply, file)
+    } catch (err) {
+      if (err.statusCode === 404) return reply.code(404).send(error('Document not found', 'NOT_FOUND'))
+      throw err
     }
   }
 

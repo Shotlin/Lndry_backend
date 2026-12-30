@@ -1,6 +1,7 @@
 import { success, error } from '../../../utils/apiResponse.js'
 import { ERROR_CODES, httpStatusFor } from '../../../constants/errors.js'
 import { logger } from '../../../config/logger.js'
+import { signMfaToken } from './mfa-token.js'
 
 /**
  * AdminAuthController
@@ -107,9 +108,9 @@ function setAuthCookies(reply, token, maxAge) {
  */
 function mapError(request, reply, err, action) {
   const code = err && err.code ? err.code : ERROR_CODES.INTERNAL_ERROR
-  const status = err && err.code
-    ? httpStatusFor(err.code)
-    : (err && err.statusCode) || 500
+  // Codes without an entry in the status table keep the status they were thrown with.
+  const mapped = err && err.code ? httpStatusFor(err.code) : 500
+  const status = mapped === 500 && err && err.statusCode ? err.statusCode : mapped
   const message = (err && err.message) || 'Internal server error'
 
   // Structured log without echoing any password value.
@@ -155,9 +156,9 @@ export class AdminAuthController {
         userAgent,
       )
 
-      const accessToken = await reply.jwtSign(result.tokenPayload, {
-        expiresIn: result.tokenExpiry,
-      })
+      const accessToken = result.requires2FA
+        ? signMfaToken(result.tokenPayload, result.tokenExpiry)
+        : await reply.jwtSign(result.tokenPayload, { expiresIn: result.tokenExpiry })
 
       setAuthCookies(reply, accessToken, cookieMaxAgeFor(result.tokenExpiry))
 
@@ -483,10 +484,19 @@ export class AdminAuthController {
 
   async disable2FA(request, reply) {
     try {
-      await this.service.disableTotp(request.user.id)
+      await this.service.disableTotp(request.user.id, request.body.code)
       return reply.code(200).send(success(null, '2FA disabled successfully'))
     } catch (err) {
       return mapError(request, reply, err, 'disable2FA')
+    }
+  }
+
+  async recoveryCodes(request, reply) {
+    try {
+      const result = await this.service.regenerateRecoveryCodes(request.user.id, request.body.code)
+      return reply.code(200).send(success(result, 'New recovery codes. Save them now, they are shown only once.'))
+    } catch (err) {
+      return mapError(request, reply, err, 'recoveryCodes')
     }
   }
 

@@ -10,6 +10,7 @@ import { storeRefreshToken, isRefreshTokenValid, revokeRefreshToken, revokeAllRe
 import { env } from '../../config/env.js'
 import { logger } from '../../config/logger.js'
 import { query } from '../../config/database.js'
+import { appTokenRole, denyAccessToken, endAllSessions } from '../../utils/session-guard.js'
 
 const SMS_SESSION_PREFIX = 'sms:session:'
 // Short-lived token issued when a staff member logs in but has multiple shop
@@ -192,36 +193,17 @@ export class AuthService {
   }
 
   /**
-   * Verify OTP and return JWT tokens
+   * The OTP check alone (same attempt limits and locks), without any login.
+   * @returns {Promise<{ success: boolean, message: string }>}
    */
-  async verifyOtp(phone, challengeIdOrOtp, otpOrRole, deviceOrRole) {
-    let challengeId = null
-    let otp = null
-    let role = null
-    let device = null
+  async confirmOtp(phone, challengeId, otp) {
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(`${challengeId || ''}`)
+    const { success, message } = await this._checkOtp(phone, isUuid ? challengeId : null, otp)
+    return { success, message }
+  }
 
-    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
-
-    // Detect if we are in new challengeId flow or legacy flow
-    if (typeof challengeIdOrOtp === 'string' && uuidRegex.test(challengeIdOrOtp)) {
-      challengeId = challengeIdOrOtp
-      otp = otpOrRole
-      device = deviceOrRole
-    } else {
-      otp = challengeIdOrOtp
-      role = otpOrRole
-      // Fallback: look up latest challenge for the phone from DB
-      const result = await query(
-        `SELECT id, account_type FROM otp_challenges WHERE phone = $1 ORDER BY created_at DESC LIMIT 1`,
-        [phone]
-      )
-      const rows = result?.rows || []
-      if (rows[0]) {
-        challengeId = rows[0].id
-        if (!role) role = rows[0].account_type
-      }
-    }
-
+  /** Verifies and consumes an OTP for `phone`. */
+  async _checkOtp(phone, challengeId, otp) {
     // Phone-level lock that outlives any single challenge: without it an
     // attacker could burn a challenge (3 guesses), request a fresh one and
     // keep guessing indefinitely.
@@ -296,12 +278,72 @@ export class AuthService {
       await redis.del(`otp:${phone}`, `otp:verify_fail:${phone}`)
     }
 
+    return { success: true, message: 'OTP verified', challenge }
+  }
+
+  /**
+   * Verify OTP and return JWT tokens.
+   *
+   * `options.restore` cancels a scheduled account deletion and signs in.
+   * `options.existingOnly` never creates an account.
+   */
+  async verifyOtp(phone, challengeIdOrOtp, otpOrRole, deviceOrRole, options = {}) {
+    let challengeId = null
+    let otp = null
+    let role = null
+    let device = null
+
+    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+
+    // Detect if we are in new challengeId flow or legacy flow
+    if (typeof challengeIdOrOtp === 'string' && uuidRegex.test(challengeIdOrOtp)) {
+      challengeId = challengeIdOrOtp
+      otp = otpOrRole
+      device = deviceOrRole
+    } else {
+      otp = challengeIdOrOtp
+      role = otpOrRole
+      // Fallback: look up latest challenge for the phone from DB
+      const result = await query(
+        `SELECT id, account_type FROM otp_challenges WHERE phone = $1 ORDER BY created_at DESC LIMIT 1`,
+        [phone]
+      )
+      const rows = result?.rows || []
+      if (rows[0]) {
+        challengeId = rows[0].id
+        if (!role) role = rows[0].account_type
+      }
+    }
+
+    const check = await this._checkOtp(phone, challengeId, otp)
+    if (!check.success) return check
+    const { challenge } = check
+
     // Normalize role: RIDER, DELIVERY → 'RIDER' (canonical value)
     const requestedRole = (role === 'RIDER' || role === 'DELIVERY' || challenge?.account_type === 'RIDER') ? 'RIDER' : 'CUSTOMER'
 
     // Find or create user
     let user = await this.repo.findByPhone(phone)
     let isNewUser = false
+
+    if (!user && options.existingOnly) {
+      return { success: false, status: 404, code: 'ACCOUNT_NOT_FOUND', message: 'No account exists for this phone number.' }
+    }
+
+    if (user?.deletion_scheduled_at && !user.is_blocked) {
+      if (!options.restore) {
+        return {
+          success: false,
+          code: 'ACCOUNT_DELETION_SCHEDULED',
+          message: 'This account is scheduled for deletion. Request a new OTP and confirm restoring it to sign in.',
+          data: { scheduled_deletion_at: new Date(user.deletion_scheduled_at).toISOString() },
+        }
+      }
+      const { AccountDeletionService } = await import('../admin/account-deletion/account-deletion.service.js')
+      await new AccountDeletionService().cancelForUser(user.id)
+      user = await this.repo.findByPhone(phone)
+      logger.info({ userId: user?.id }, 'Scheduled account deletion cancelled at sign-in')
+    }
 
     if (!user) {
       user = await this.repo.createUser(phone, requestedRole)
@@ -320,13 +362,6 @@ export class AuthService {
     }
 
     if (!user.is_active) {
-      // Approved for deletion: deactivated during the 30-day grace period.
-      if (user.deletion_scheduled_at) {
-        return {
-          success: false,
-          message: 'This account has been closed and is scheduled for deletion. Contact support if this is a mistake.',
-        }
-      }
       return { success: false, message: 'Your account has been blocked. Contact support.' }
     }
 
@@ -363,21 +398,24 @@ export class AuthService {
     if (staffAssignments.length === 1 && !role) {
       // Single shop and no role specified → issue shop-scoped JWT directly
       const assignment = staffAssignments[0]
+      const tokenRole = await appTokenRole(user.id, user.role)
       const accessToken = signAccessToken(
         {
           id: user.id,
           phone: user.phone,
-          role: user.role,
+          role: tokenRole,
           shopId: assignment.vendor_id,
           shopRole: assignment.role,
           permissions: assignment.permissions || [],
+          session_version: user.session_version,
         },
         { expiresIn: '24h' }
       )
       const refreshToken = signRefreshToken({
         id: user.id,
         phone: user.phone,
-        role: user.role,
+        role: tokenRole,
+        session_version: user.session_version,
       })
       await storeRefreshToken(user.id, refreshToken)
 
@@ -416,8 +454,9 @@ export class AuthService {
         {
           id: user.id,
           phone: user.phone,
-          role: user.role,
+          role: await appTokenRole(user.id, user.role),
           requires_shop_selection: true,
+          session_version: user.session_version,
         },
         { expiresIn: TEMP_TOKEN_EXPIRY }
       )
@@ -458,7 +497,7 @@ export class AuthService {
     // through the customer app, otherwise every authorize(['CUSTOMER'])
     // route (e.g. quote/checkout) 403s for anyone who has ever also used
     // the rider app with the same number.
-    const payload = { id: user.id, phone: user.phone, role: requestedRole }
+    const payload = { id: user.id, phone: user.phone, role: requestedRole, session_version: user.session_version }
     const tokens = generateTokenPair(payload)
 
     await storeRefreshToken(user.id, tokens.refreshToken)
@@ -509,6 +548,9 @@ export class AuthService {
       if (!user || !user.is_active) {
         return { success: false, message: 'User account is not active' }
       }
+      if (decoded.session_version != null && decoded.session_version !== user.session_version) {
+        return { success: false, message: 'Invalid or expired refresh token' }
+      }
 
       // Re-attach shop scope when the user has exactly one active vendor assignment.
       // This preserves shopId / shopRole / permissions that the initial verifyOtp
@@ -530,16 +572,19 @@ export class AuthService {
       // app), and re-deriving from user.role here would flip a live
       // customer session to RIDER on its next silent refresh even after
       // verifyOtp's login-time fix.
+      // The role is decided again on every rotation (see appTokenRole).
+      const tokenRole = await appTokenRole(user.id, decoded.role)
       if (staffAssignments.length === 1) {
         const assignment = staffAssignments[0]
         accessToken = signAccessToken(
           {
             id: user.id,
             phone: user.phone,
-            role: decoded.role,
+            role: tokenRole,
             shopId: assignment.vendor_id,
             shopRole: assignment.role,
             permissions: assignment.permissions || [],
+            session_version: user.session_version,
           },
           { expiresIn: '24h' }
         )
@@ -549,7 +594,7 @@ export class AuthService {
         )
       } else {
         // No shop assignment or multiple — issue a plain token
-        const payload = { id: user.id, phone: user.phone, role: decoded.role }
+        const payload = { id: user.id, phone: user.phone, role: tokenRole, session_version: user.session_version }
         accessToken = signAccessToken(payload, { expiresIn: '24h' })
       }
 
@@ -558,7 +603,8 @@ export class AuthService {
       const newRefreshToken = signRefreshToken({
         id: user.id,
         phone: user.phone,
-        role: decoded.role,
+        role: tokenRole,
+        session_version: user.session_version,
       })
       await storeRefreshToken(user.id, newRefreshToken)
       await revokeRefreshToken(user.id, refreshToken, { graceSeconds: ROTATION_GRACE_SECONDS })
@@ -577,7 +623,14 @@ export class AuthService {
   /**
    * Logout — invalidate refresh token
    */
-  async logout(userId, { refreshToken = null } = {}) {
+  async logout(userId, { refreshToken = null, all = false, accessToken = null } = {}) {
+    if (all) {
+      await endAllSessions(userId)
+      logger.info({ userId }, 'User logged out of all sessions')
+      return
+    }
+    // The access token presented with the logout stops working as well.
+    await denyAccessToken(accessToken)
     if (refreshToken) {
       await revokeRefreshToken(userId, refreshToken, { graceSeconds: 0 })
       logger.info({ userId }, 'User logged out of one session')
@@ -590,10 +643,13 @@ export class AuthService {
   /**
    * Delete user account (GDPR compliance)
    */
-  async deleteAccount(userId) {
-    await this.repo.deleteUser(userId)
-    await revokeAllRefreshTokens(userId)
-    logger.info({ userId }, 'User account deleted')
+  async deleteAccount(userId, actor = { userId }) {
+    const { AccountDeletionService } = await import('../admin/account-deletion/account-deletion.service.js')
+    const result = await new AccountDeletionService().deleteWithoutOtp(userId, actor)
+    if (!result.success) {
+      throw { statusCode: result.code === 'FORBIDDEN' ? 403 : 404, message: result.message, code: result.code }
+    }
+    logger.info({ userId }, 'Account deletion requested')
   }
 
   /**
@@ -641,10 +697,11 @@ export class AuthService {
       {
         id: user.id,
         phone: user.phone,
-        role: user.role,
+        role: await appTokenRole(user.id, user.role),
         shopId: assignment.vendor_id,
         shopRole: assignment.role,
         permissions: assignment.permissions || [],
+        session_version: user.session_version,
       },
       { expiresIn: '24h' }
     )

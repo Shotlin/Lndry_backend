@@ -52,6 +52,15 @@ export default async function deliveryRoutes(fastify) {
     schema: getDocumentsSchema,
   }, controller.getDocuments.bind(controller))
 
+  // GET /documents/:documentId/file — the captain's own private document
+  fastify.get('/documents/:documentId/file', {
+    schema: {
+      tags: ['Delivery'],
+      summary: 'Open a private captain document',
+      params: { type: 'object', required: ['documentId'], properties: { documentId: { type: 'string', format: 'uuid' } } },
+    },
+  }, controller.getDocumentFile.bind(controller))
+
   // POST /documents/:type — Upload specific document type
   fastify.post('/documents/:type', {
     schema: uploadDocumentSchema,

@@ -45,6 +45,8 @@ export function buildOriginChecker(config = env) {
       if (protocol !== 'https:' && protocol !== 'http:') return false
       if (ALLOWED_HOST_SUFFIXES.some((suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`))) return true
       if (vercelAllowlist) return vercelAllowlist.has(hostname)
+      // Anyone can publish on *.vercel.app: production trusts only listed hosts.
+      if (config.NODE_ENV === 'production') return false
       return hostname === 'vercel.app' || hostname.endsWith('.vercel.app')
     } catch {
       return false

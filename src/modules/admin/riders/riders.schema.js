@@ -111,3 +111,14 @@ export const verifyDocumentSchema = {
     },
   },
 }
+
+export const documentFileSchema = {
+  params: {
+    type: 'object',
+    required: ['id', 'documentId'],
+    properties: {
+      id: { type: 'string', pattern: uuidPattern },
+      documentId: { type: 'string', pattern: uuidPattern },
+    },
+  },
+}

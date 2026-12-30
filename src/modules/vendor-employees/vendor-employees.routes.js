@@ -1,6 +1,10 @@
 import { VendorEmployeesController } from './vendor-employees.controller.js'
 import { VendorEmployeesService } from './vendor-employees.service.js'
 import { VendorEmployeesRepository } from './vendor-employees.repository.js'
+import { loadVendorActor } from '../../middlewares/vendor-permission.js'
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const CROSS_SHOP = 'Forbidden — resource is not scoped to your shop'
 
 /**
  * Vendor Employee routes plugin
@@ -23,40 +27,37 @@ export default async function vendorEmployeesRoutes(fastify) {
   const controller = new VendorEmployeesController(service)
 
   /**
-   * Allow platform ADMIN or vendor employee with VENDOR_OWNER role for write ops.
+   * Platform ADMIN may act on any shop. Everyone else acts only on their own
+   * shop: a shop named in the URL, the X-Shop-Id header or the body must be
+   * that shop, and their CURRENT roster role must be one of `roles`.
+   * (Shop accounts are never ADMIN here: see utils/session-guard.js.)
    */
-  const canWrite = async function requireVendorOwnerOrPlatformAdmin(request, reply) {
-    const role = request.user?.role
-    const shopRole = request.user?.shopRole || request.user?.shop_role
-    // `users.role` is hard-coded to 'ADMIN' for EVERY vendor-employee login
-    // (createUserWithPassword), not just genuine platform Super Admins — so
-    // the ADMIN bypass must only apply when there's no shop context at all.
-    // Otherwise a VENDOR_STAFF/VENDOR_RIDER session would incorrectly clear
-    // this gate via the coincidental `role==='ADMIN'` value.
-    if (role === 'ADMIN' && !shopRole) return
-    if (shopRole === 'VENDOR_OWNER') return
-    return reply.code(403).send({
-      success: false,
-      message: 'Forbidden — Vendor Owner or Super Admin access required',
-      code: 'FORBIDDEN',
-    })
+  const ownShop = (roles, refusal) => async function requireOwnShop(request, reply) {
+    const user = request.user
+    if (user?.role === 'ADMIN' && !(user.shopRole || user.shop_role)) return
+
+    const deny = (code, message) => reply.code(403).send({ success: false, message, code })
+    const named = [request.params?.shopId, request.headers['x-shop-id'], request.body?.vendor_id]
+      .filter(Boolean)
+      .map((v) => String(v).trim().toLowerCase())
+    const wanted = String(user?.shopId || user?.vendor_id || named[0] || '').toLowerCase() || null
+    if (named.some((id) => id !== wanted) || (wanted && !UUID.test(wanted))) {
+      return deny('CROSS_SHOP_ACCESS_DENIED', CROSS_SHOP)
+    }
+
+    const actor = await loadVendorActor(user.id, wanted)
+    if (!actor) {
+      // On a roster, but not this shop's: a cross-shop request.
+      return wanted && (await loadVendorActor(user.id, null))
+        ? deny('CROSS_SHOP_ACCESS_DENIED', CROSS_SHOP)
+        : deny('FORBIDDEN', refusal)
+    }
+    if (!roles.includes(actor.role)) return deny('FORBIDDEN', refusal)
+    request.ownShopId = actor.vendorId
   }
 
-  /**
-   * Allow platform ADMIN or vendor employee with VENDOR_OWNER/VENDOR_STAFF role for reads.
-   */
-  const canRead = async function requireVendorStaffOrPlatformAdmin(request, reply) {
-    const role = request.user?.role
-    const shopRole = request.user?.shopRole || request.user?.shop_role
-    // See canWrite above — ADMIN bypass only applies with no shop context.
-    if (role === 'ADMIN' && !shopRole) return
-    if (shopRole === 'VENDOR_OWNER' || shopRole === 'VENDOR_STAFF') return
-    return reply.code(403).send({
-      success: false,
-      message: 'Forbidden — Vendor Owner/Staff or Super Admin access required',
-      code: 'FORBIDDEN',
-    })
-  }
+  const canWrite = ownShop(['VENDOR_OWNER'], 'Forbidden — Vendor Owner or Super Admin access required')
+  const canRead = ownShop(['VENDOR_OWNER', 'VENDOR_STAFF'], 'Forbidden — Vendor Owner/Staff or Super Admin access required')
 
   const writePreHandlers = [fastify.authenticate, canWrite]
   const readPreHandlers = [fastify.authenticate, canRead]
@@ -132,6 +133,8 @@ export default async function vendorEmployeesRoutes(fastify) {
         required: ['id'],
         properties: {
           id: { type: 'string', format: 'uuid' },
+          // Present on the /vendors/:shopId/staff mount; undeclared params are stripped.
+          shopId: { type: 'string', format: 'uuid' },
         },
       },
     },
@@ -150,6 +153,8 @@ export default async function vendorEmployeesRoutes(fastify) {
         required: ['id'],
         properties: {
           id: { type: 'string', format: 'uuid' },
+          // Present on the /vendors/:shopId/staff mount; undeclared params are stripped.
+          shopId: { type: 'string', format: 'uuid' },
         },
       },
     },
@@ -170,6 +175,8 @@ export default async function vendorEmployeesRoutes(fastify) {
         required: ['id'],
         properties: {
           id: { type: 'string', format: 'uuid' },
+          // Present on the /vendors/:shopId/staff mount; undeclared params are stripped.
+          shopId: { type: 'string', format: 'uuid' },
         },
       },
     },
@@ -196,6 +203,8 @@ export default async function vendorEmployeesRoutes(fastify) {
         required: ['id'],
         properties: {
           id: { type: 'string', format: 'uuid' },
+          // Present on the /vendors/:shopId/staff mount; undeclared params are stripped.
+          shopId: { type: 'string', format: 'uuid' },
         },
       },
     },
@@ -226,6 +235,8 @@ export default async function vendorEmployeesRoutes(fastify) {
         required: ['id'],
         properties: {
           id: { type: 'string', format: 'uuid' },
+          // Present on the /vendors/:shopId/staff mount; undeclared params are stripped.
+          shopId: { type: 'string', format: 'uuid' },
         },
       },
     },

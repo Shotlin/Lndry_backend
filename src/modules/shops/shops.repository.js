@@ -1,4 +1,5 @@
 import { query } from '../../config/database.js'
+import { decryptRow, encryptFields } from '../../utils/field-crypto.js'
 
 /**
  * Shops repository — all SQL queries for vendors
@@ -19,7 +20,8 @@ export class ShopsRepository {
    * @param {object} data - Shop data
    * @returns {Promise<object>} Created shop
    */
-  async create(data) {
+  async create(input) {
+    const data = encryptFields(input)
     const { rows } = await query(
       `INSERT INTO vendors (
         name, slug, branch_code, description, logo_url, banner_url,
@@ -60,7 +62,7 @@ export class ShopsRepository {
         data.created_by,
       ]
     )
-    return rows[0]
+    return decryptRow(rows[0])
   }
 
   /**
@@ -84,7 +86,7 @@ export class ShopsRepository {
       FROM vendors
       WHERE id = $1` + (includeDeleted ? '' : ' AND deleted_at IS NULL')
     const { rows } = await query(sql, [id])
-    return rows[0] || null
+    return decryptRow(rows[0] || null)
   }
 
   /**
@@ -227,7 +229,8 @@ export class ShopsRepository {
    * @param {object} data - Fields to update
    * @returns {Promise<object|null>}
    */
-  async update(id, data) {
+  async update(id, input) {
+    const data = encryptFields(input)
     const fieldMap = {
       name: 'name',
       description: 'description',
@@ -294,7 +297,7 @@ export class ShopsRepository {
         created_by, created_at, updated_at`,
       params
     )
-    return rows[0] || null
+    return decryptRow(rows[0] || null)
   }
 
   /**

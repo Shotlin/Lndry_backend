@@ -1,5 +1,11 @@
 import { AdminRidersService } from './riders.service.js'
 import { success, error } from '../../../utils/apiResponse.js'
+import { isPrivateUrl, privateRouteUrl, readPrivateDocument, sendPrivateFile } from '../../../utils/private-files.js'
+
+/** Private documents are linked through the authenticated file route; other stored addresses are returned as they are. */
+const documentUrl = (doc, riderId) => isPrivateUrl(doc.doc_url)
+  ? privateRouteUrl(`/api/v1/admin/riders/${riderId}/documents/${doc.id}/file`)
+  : doc.doc_url
 
 const svc = new AdminRidersService()
 
@@ -97,7 +103,8 @@ export class AdminRidersController {
       const formatted = data.map(doc => ({
         ...doc,
         type: doc.doc_type,
-        url: doc.doc_url,
+        doc_url: documentUrl(doc, request.params.id),
+        url: documentUrl(doc, request.params.id),
         status: doc.verified ? 'APPROVED' : (doc.verified_at != null ? 'REJECTED' : 'PENDING')
       }))
       return success(formatted, 'Documents fetched')
@@ -115,11 +122,21 @@ export class AdminRidersController {
     const formattedDoc = {
       ...doc,
       type: doc.doc_type,
-      url: doc.doc_url,
+      doc_url: documentUrl(doc, doc.rider_id),
+      url: documentUrl(doc, doc.rider_id),
       status: doc.verified ? 'APPROVED' : (doc.verified_at != null ? 'REJECTED' : 'PENDING')
     }
 
     return success(formattedDoc, 'Document verified')
+  }
+
+  async getDocumentFile(request, reply) {
+    const doc = (await svc.getDocuments(request.params.id)).find((d) => d.id === request.params.documentId)
+    if (!doc || !isPrivateUrl(doc.doc_url)) {
+      return reply.code(404).send({ success: false, message: 'Document not found', code: 'NOT_FOUND' })
+    }
+    const file = await readPrivateDocument(doc.doc_url)
+    return sendPrivateFile(reply, file)
   }
 
   async getLiveLocations(request, reply) {

@@ -1,0 +1,14 @@
+# nginx access logs: daily, compressed, kept 400 days.
+# Install on the server:  sudo cp deploy/production/logrotate/lndry-nginx /etc/logrotate.d/lndry-nginx
+/srv/lndry/logs/nginx/*.log {
+    su root root
+    daily
+    rotate 400
+    maxage 400
+    dateext
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

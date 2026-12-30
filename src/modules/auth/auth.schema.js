@@ -43,6 +43,8 @@ export const verifyOtpSchema = {
       otp: { type: 'string', pattern: '^[0-9]{4,8}$' },
       role: { type: 'string', enum: ['CUSTOMER', 'RIDER', 'DELIVERY', 'vendor', 'VENDOR'] },
       challenge_id: { type: 'string', format: 'uuid' },
+      restore: { type: 'boolean' },
+      existing_only: { type: 'boolean' },
       device: {
         type: 'object',
         properties: {

@@ -23,9 +23,8 @@ const envSchema = z.object({
   FRONTEND_URL: z.string().url().optional(),
   ADMIN_URL: z.string().url().optional(),
   CORS_ORIGINS: z.string().default('http://localhost:4501,http://localhost:3001,http://localhost:3002'),
-  // When set, only these exact hostnames are trusted under the vercel.app
-  // suffix (instead of trusting any *.vercel.app deployment). Optional —
-  // unset preserves the broader suffix-match default.
+  // Exact hostnames trusted under the vercel.app suffix. Unset: production
+  // trusts none, other environments trust any *.vercel.app deployment.
   CORS_ALLOWED_VERCEL_HOSTS: z.string().optional(),
   // Which proxies may set X-Forwarded-For. Default trusts only private /
   // loopback addresses (nginx, cloudflared, an AWS load balancer on the VPC),
@@ -47,6 +46,13 @@ const envSchema = z.object({
   // Encrypts credentials saved from the dashboard (Razorpay / 2Factor). Required in production before
   // any secret can be saved there; changing it makes already-saved secrets unreadable (re-enter them).
   SETTINGS_ENCRYPTION_KEY: z.string().min(32).optional(),
+  // Encrypts personal data at rest (bank details, PAN, KYC and captain documents, authenticator
+  // secrets). Unset: stored as plain text. Once set, keep it backed up and never change it.
+  DATA_ENCRYPTION_KEY: z.preprocess((v) => (v === '' ? undefined : v), z.string().min(32).optional()),
+  // Folder for private documents. Default: <app>/storage/documents.
+  DOCUMENTS_DIR: z.preprocess((v) => (v === '' ? undefined : v), z.string().optional()),
+  // Public address of this API, used in links to private documents. Default: origin of MEDIA_PUBLIC_URL.
+  PUBLIC_API_URL: z.preprocess((v) => (v === '' ? undefined : v), z.string().url().optional()),
 
   // PostgreSQL
   DB_HOST: z.string().default('localhost'),
@@ -280,7 +286,7 @@ export function findProductionConfigProblems(cfg) {
     warn.push('Razorpay is using TEST keys in production.')
   }
   if (!cfg.CORS_ALLOWED_VERCEL_HOSTS) {
-    warn.push('CORS trusts every *.vercel.app origin. Set CORS_ALLOWED_VERCEL_HOSTS to your exact hostnames.')
+    warn.push('CORS_ALLOWED_VERCEL_HOSTS is unset: no *.vercel.app origin is trusted. List your Vercel hostnames if any web app runs there.')
   }
   if (!cfg.DB_SSL && cfg.DB_HOST && !['localhost', '127.0.0.1', 'postgres', 'db'].includes(cfg.DB_HOST)) {
     warn.push('DB_SSL is off while DB_HOST is remote — database traffic is unencrypted.')
@@ -290,6 +296,9 @@ export function findProductionConfigProblems(cfg) {
   }
   if (cfg.SMS_PROVIDER === 'none' && !cfg.TWO_FACTOR_API_KEY) {
     warn.push('No SMS provider in the environment (SMS_PROVIDER=none, no TWO_FACTOR_API_KEY). Login works only if an SMS provider is saved in the dashboard settings; otherwise send-otp returns 503.')
+  }
+  if (!cfg.DATA_ENCRYPTION_KEY) {
+    warn.push('DATA_ENCRYPTION_KEY is not set — bank details, PAN and KYC documents are stored WITHOUT encryption.')
   }
   if (!cfg.REDIS_PASSWORD) warn.push('REDIS_PASSWORD is empty.')
   if (!cfg.SENTRY_DSN) warn.push('SENTRY_DSN is not set — production errors will not be reported.')

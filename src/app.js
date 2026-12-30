@@ -291,6 +291,11 @@ export const buildApp = async () => {
     prefix: '/api/v1/maps',
   })
 
+  // Privacy (DPDP): notice, consent, data download, requests, nominee, account deletion
+  await app.register(import('./modules/privacy/privacy.routes.js'), {
+    prefix: '/api/v1/privacy',
+  })
+
   // Admin — fully implemented
   await app.register(import('./modules/admin/admin.routes.js'), {
     prefix: '/api/v1/admin',
@@ -929,22 +934,40 @@ export const buildApp = async () => {
   // Read results with: docker compose logs api | grep VENDOR_SPLASH_DIAG
   // Safe to delete this route once that investigation is closed.
   app.post('/health/diag', {
+    bodyLimit: 2048,
+    config: { rateLimit: { max: 120, timeWindow: '1 minute' } },
     schema: {
       tags: ['Health'],
       summary: 'Temporary client startup checkpoint logger (vendor app splash-hang investigation)',
       body: {
         type: 'object',
         properties: {
-          app: { type: 'string' },
-          sessionId: { type: 'string' },
-          step: { type: 'string' },
-          extra: { type: 'object', additionalProperties: true },
+          app: { type: 'string', maxLength: 20 },
+          sessionId: { type: 'string', maxLength: 40 },
+          step: { type: 'string', maxLength: 64 },
+          extra: {
+            type: 'object',
+            properties: {
+              method: { type: 'string', maxLength: 10 },
+              status: { type: ['integer', 'null'] },
+            },
+          },
         },
       },
     },
   }, async (request, reply) => {
+    // Only short codes are logged, never free text or anything about a person.
+    const { app: client, sessionId, step, extra } = request.body || {}
+    const code = (value, pattern) => (typeof value === 'string' && pattern.test(value) ? value : undefined)
     request.log.info(
-      { tag: 'VENDOR_SPLASH_DIAG', ...request.body, ip: request.ip },
+      {
+        tag: 'VENDOR_SPLASH_DIAG',
+        app: code(client, /^[a-z]{1,20}$/),
+        sessionId: code(sessionId, /^[0-9]{1,20}$/),
+        step: code(step, /^[a-z0-9_]{1,64}$/),
+        method: code(extra?.method, /^[A-Z]{3,7}$/),
+        status: Number.isInteger(extra?.status) ? extra.status : undefined,
+      },
       'VENDOR_SPLASH_DIAG'
     )
     return reply.code(204).send()

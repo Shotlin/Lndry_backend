@@ -1,5 +1,6 @@
 import { AdminCustomersService } from './customers.service.js'
-import { success, error } from '../../../utils/apiResponse.js'
+import { success, error, error as failure } from '../../../utils/apiResponse.js'
+import { hasWithdrawnMarketing, MARKETING_OFF_MESSAGE } from '../../privacy/marketing.js'
 
 const svc = new AdminCustomersService()
 
@@ -52,6 +53,10 @@ export class AdminCustomersController {
 
   async sendNotification(request, reply) {
     const { title, body } = request.body
+    // A free-written admin message has no type, so it counts as promotional.
+    if (await hasWithdrawnMarketing(request.params.id)) {
+      return reply.code(409).send(failure(MARKETING_OFF_MESSAGE, 'MARKETING_OPTED_OUT'))
+    }
     await svc.sendPersonalNotification(request.params.id, title, body, request.server)
     return success(null, 'Notification sent')
   }

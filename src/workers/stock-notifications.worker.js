@@ -3,6 +3,7 @@ import { query } from '../config/database.js'
 import { WishlistRepository } from '../modules/wishlist/wishlist.repository.js'
 import { NotificationsRepository } from '../modules/notifications/notifications.repository.js'
 import { NotificationsService } from '../modules/notifications/notifications.service.js'
+import { hasWithdrawnMarketing } from '../modules/privacy/marketing.js'
 
 /**
  * Stock-notifications worker — processes BullMQ `stock-notifications`
@@ -54,6 +55,7 @@ export function createStockNotificationsProcessor(deps = {}) {
     deps.notificationsService ||
     new NotificationsService(new NotificationsRepository(), null)
   const findProductMeta = deps.findProductMeta || defaultFindProductMeta
+  const marketingOff = deps.hasWithdrawnMarketing || hasWithdrawnMarketing
   // Resolve batch size: invalid (NaN / not a number) → DEFAULT_BATCH_SIZE,
   // otherwise clamp into [1, 1000] so callers can't accidentally request
   // 0 / negative / huge batches.
@@ -69,6 +71,7 @@ export function createStockNotificationsProcessor(deps = {}) {
         wishlistRepository,
         notificationsService,
         findProductMeta,
+        marketingOff,
         batchSize,
       })
     }
@@ -167,6 +170,11 @@ async function handleWishlistRestock(job, ctx) {
     for (const row of batch) {
       const userId = row.user_id
       try {
+        // A restock alert is promotional.
+        if (await ctx.marketingOff(userId)) {
+          skipped += 1
+          continue
+        }
         await ctx.notificationsService.sendNotification(userId, {
           title,
           body,

@@ -4,6 +4,8 @@ import { getClient, query } from '../../config/database.js'
 import { logger } from '../../config/logger.js'
 import { env } from '../../config/env.js'
 import { WatermarkService } from '../watermark/watermark.service.js'
+import { encryptField } from '../../utils/field-crypto.js'
+import { removePrivateDocument } from '../../utils/private-files.js'
 import { emit as emitAudit } from '../../utils/audit-log.js'
 import { autoPublishAfterChange } from './vendor-publishing.js'
 import { normalizeVendorType, capabilitiesFor, VENDOR_TYPES } from './vendor-tier.js'
@@ -489,9 +491,9 @@ export class VendorsService {
          RETURNING *`,
         [ownerId, name, phone, ownerName, email, data.description ?? null, data.address_line1 ?? null,
          data.address_line2 ?? null, data.city ?? null, data.state ?? null, data.pincode ?? null,
-         data.lat ?? null, data.lng ?? null, data.gst_number ?? null, data.pan_number ?? null,
-         data.bank_account_number ?? null, data.bank_ifsc ?? null, data.bank_name ?? null,
-         data.bank_holder_name ?? null, radius, capacity]
+         data.lat ?? null, data.lng ?? null, data.gst_number ?? null, encryptField(data.pan_number ?? null),
+         encryptField(data.bank_account_number ?? null), encryptField(data.bank_ifsc ?? null), data.bank_name ?? null,
+         encryptField(data.bank_holder_name ?? null), radius, capacity]
       )
       await client.query('COMMIT')
 
@@ -524,9 +526,13 @@ export class VendorsService {
   async adminAddVendorDocument(vendorId, type, fileUrl) {
     const vendor = await this.repo.findById(vendorId)
     if (!vendor) throw { statusCode: 404, message: 'Vendor not found' }
-    // A re-upload replaces the earlier document of the same type.
-    await query(`DELETE FROM vendor_documents WHERE vendor_id = $1 AND document_type = $2`, [vendorId, type])
     const doc = await this.repo.addDocument(vendorId, type, fileUrl)
+    // A re-upload replaces the earlier document of the same type.
+    const replaced = await query(
+      `DELETE FROM vendor_documents WHERE vendor_id = $1 AND document_type = $2 AND id <> $3 RETURNING file_url`,
+      [vendorId, type, doc.id]
+    )
+    for (const old of replaced?.rows || []) await removePrivateDocument(old.file_url)
     // Admin-supplied documents are verified by the admin who uploaded them.
     return this.repo.updateDocumentStatus(doc.id, 'APPROVED', null)
   }
@@ -535,6 +541,7 @@ export class VendorsService {
     const doc = await this.repo.getDocumentById(docId)
     if (!doc || doc.vendor_id !== vendorId) throw { statusCode: 404, message: 'Document not found' }
     await query('DELETE FROM vendor_documents WHERE id = $1', [docId])
+    await removePrivateDocument(doc.file_url)
     return { success: true }
   }
 
@@ -713,6 +720,7 @@ export class VendorsService {
       throw { statusCode: 404, message: 'Document not found' }
     }
     await query('DELETE FROM vendor_documents WHERE id = $1', [docId])
+    await removePrivateDocument(doc.file_url)
     return { success: true }
   }
 

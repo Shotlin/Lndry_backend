@@ -8,6 +8,7 @@ import {
   listAccountDeletionSchema,
   approveAccountDeletionSchema,
   rejectAccountDeletionSchema,
+  cancelAccountDeletionSchema,
 } from './account-deletion.schema.js'
 
 const build = () =>
@@ -51,4 +52,17 @@ export default async function accountDeletionAdminRoutes(fastify) {
     schema: rejectAccountDeletionSchema,
     preHandler: adminAuth,
   }, controller.reject.bind(controller))
+  fastify.post('/:id/cancel', {
+    schema: cancelAccountDeletionSchema,
+    preHandler: adminAuth,
+  }, controller.cancel.bind(controller))
+}
+
+/** Also served at /api/v1/admin/account-deletion/:id/cancel. */
+export async function accountDeletionCancelRoutes(fastify) {
+  const controller = build()
+  fastify.post('/:id/cancel', {
+    schema: cancelAccountDeletionSchema,
+    preHandler: [fastify.authenticate, fastify.requireAdmin],
+  }, controller.cancel.bind(controller))
 }
